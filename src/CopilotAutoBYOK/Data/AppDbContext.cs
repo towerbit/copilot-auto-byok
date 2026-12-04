@@ -12,6 +12,8 @@ public class AppDbContext : DbContext
     public DbSet<AutoCopilotBindingEntity> AutoCopilot { get; set; } = null!;
     public DbSet<ByokEnvConfigEntity> ByokEnv { get; set; } = null!;
     public DbSet<RequestMetricsEntity> RequestMetrics { get; set; } = null!;
+    public DbSet<FastPoolItemEntity> FastPoolItems { get; set; } = null!;
+    public DbSet<AppSettingEntity> AppSettings { get; set; } = null!;
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -86,6 +88,28 @@ public class AppDbContext : DbContext
             entity.HasIndex(e => new { e.Timestamp, e.ActualModel }).HasDatabaseName("idx_timestamp_model");
             entity.HasIndex(e => new { e.Timestamp, e.IsSuccess }).HasDatabaseName("idx_timestamp_success");
             entity.HasIndex(e => new { e.ActualModel, e.Timestamp }).HasDatabaseName("idx_model_timestamp");
+        });
+
+        // 候选池：配置与最近一次测速结果同表存放。
+        // 注意：PoolService.EnsureSchema() 里有同名原生 DDL 用于老库补齐，两者必须保持一致。
+        modelBuilder.Entity<FastPoolItemEntity>(entity =>
+        {
+            entity.ToTable("FastPoolItems");
+            entity.HasKey(e => new { e.ProviderId, e.Model });
+            entity.Property(e => e.ProviderId).HasMaxLength(50);
+            entity.Property(e => e.Model).HasMaxLength(200);
+            entity.Property(e => e.ProviderType).IsRequired().HasMaxLength(50);
+            entity.Property(e => e.AddedAt).IsRequired();
+            entity.Property(e => e.Status).HasMaxLength(50);
+            entity.Property(e => e.LastError).HasMaxLength(1000);
+        });
+
+        modelBuilder.Entity<AppSettingEntity>(entity =>
+        {
+            entity.ToTable("AppSettings");
+            entity.HasKey(e => e.SettingKey);
+            entity.Property(e => e.SettingKey).HasMaxLength(100);
+            entity.Property(e => e.Value).IsRequired();
         });
     }
 }
@@ -163,4 +187,36 @@ public class RequestMetricsEntity
     public bool IsSuccess { get; set; }
     public string? Error { get; set; }
     public double EstimatedCost { get; set; }
+}
+
+/// <summary>
+/// 候选池条目。配置列（ProviderId/Model/ProviderType/Enabled/AddedAt）
+/// 与最近一次测速结果列（LastProbeAt 之后）同表存放。
+/// </summary>
+public class FastPoolItemEntity
+{
+    public string ProviderId { get; set; } = "";
+    public string Model { get; set; } = "";
+    public string ProviderType { get; set; } = "openai";
+    public bool Enabled { get; set; } = true;
+    public DateTime AddedAt { get; set; } = DateTime.UtcNow;
+
+    public DateTime? LastProbeAt { get; set; }
+    public int? TtftMs { get; set; }
+    public double? Tps { get; set; }
+
+    /// <summary>ok / throttled / timeout / error / misconfigured</summary>
+    public string? Status { get; set; }
+    public int? HttpStatus { get; set; }
+    public string? LastError { get; set; }
+
+    /// <summary>最近 5 次采样（JSON 数组），用于中位数与“数据陈旧”判断。</summary>
+    public string? SamplesJson { get; set; }
+}
+
+/// <summary>全局键值设置，例如 fast_pool.sortBy.openai。</summary>
+public class AppSettingEntity
+{
+    public string SettingKey { get; set; } = "";
+    public string Value { get; set; } = "";
 }

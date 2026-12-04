@@ -1954,3 +1954,375 @@ textarea {
         min-width: 0;
     }
 }
+
+/* ============================================================
+   快速模型（候选池 / 手动测速）
+   ============================================================ */
+
+/* ── 测速进度弹窗 ───────────────────────────────────────── */
+.probe-target {
+    font-size: 13px;
+    color: var(--text-secondary);
+}
+
+.probe-track {
+    height: 8px;
+    border-radius: 4px;
+    background: rgba(127, 127, 127, .18);
+    overflow: hidden;
+}
+
+.probe-fill {
+    width: 0;
+    height: 100%;
+    border-radius: 4px;
+    background: var(--accent);
+    transition: width .25s ease;
+}
+
+.probe-stats {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+/* ── 面板 ───────────────────────────────────────────────── */
+.pool-panel {
+    background: var(--bg-card);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-sm);
+    padding: var(--space-4);
+    margin-bottom: var(--space-5);
+}
+
+.pool-panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+    margin-bottom: var(--space-3);
+}
+
+.pool-panel-header h3 {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.pool-type-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+}
+
+.pool-type-dot.openai { background: #107C10; }
+.pool-type-dot.anthropic { background: #8764B8; }
+
+.pool-panel-side {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--space-3);
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-wrap: wrap;
+}
+
+.pool-current {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: right;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.pool-current-none { color: var(--text-tertiary); }
+
+.pool-current-metric {
+    font-family: var(--font-mono);
+    color: var(--text-tertiary);
+}
+
+.pool-sort {
+    /* 全局表单控件有 width:100%，这里必须显式改回 auto，否则会把面板头部撑断 */
+    width: auto;
+    flex: 0 0 auto;
+    height: 30px;
+    padding: 0 32px 0 var(--space-2);
+    font-size: 12px;
+    color: var(--text-primary);
+    background: var(--bg-card-solid);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    outline: none;
+}
+
+.pool-sort:focus { border-color: var(--border-focus); }
+
+/* 测速中锁定：仅锁定被测速的那个 type */
+.pool-panel.locked .shuttle-list,
+.pool-panel.locked .shuttle-col-foot {
+    opacity: .55;
+    pointer-events: none;
+}
+
+.pool-panel.locked .pool-panel-header h3::after {
+    content: "测速中，暂不可修改";
+    margin-left: var(--space-2);
+    padding: 1px 8px;
+    border-radius: 9px;
+    background: var(--warning-bg);
+    color: var(--warning);
+    font-size: 11px;
+    font-weight: 400;
+}
+
+/* ── 双列穿梭 ───────────────────────────────────────────── */
+.shuttle {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+    gap: var(--space-3);
+    align-items: stretch;
+}
+
+.shuttle-col {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    background: var(--bg-card-solid);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+}
+
+.shuttle-col-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    border-bottom: 1px solid var(--border-default);
+    background: rgba(127, 127, 127, .06);
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.shuttle-col-head em {
+    font-style: normal;
+    font-family: var(--font-mono);
+    color: var(--text-tertiary);
+}
+
+.shuttle-search {
+    margin-left: auto;
+    width: 150px;
+    min-width: 90px;
+    height: 26px;
+    padding: 0 var(--space-2);
+    font-size: 12px;
+    color: var(--text-primary);
+    background: var(--bg-card-solid);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    outline: none;
+}
+
+.shuttle-search:focus { border-color: var(--border-focus); }
+
+.shuttle-list {
+    height: 300px;
+    overflow-y: auto;
+    padding: var(--space-1);
+}
+
+.shuttle-col-foot {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    border-top: 1px solid var(--border-default);
+    background: rgba(127, 127, 127, .06);
+}
+
+/* 只有主操作按钮靠右，全选/反选留在左侧成组 */
+.shuttle-col-foot .btn:last-child { margin-left: auto; }
+
+.btn-sm {
+    min-height: 26px;
+    padding: 0 10px;
+    font-size: 12px;
+    font-weight: 400;
+}
+
+.btn-ghost {
+    background: transparent;
+    color: var(--text-secondary);
+    border: 1px solid transparent;
+}
+
+.btn-ghost:hover {
+    background: rgba(127, 127, 127, .14);
+    color: var(--text-primary);
+}
+
+.btn-ghost.is-active {
+    background: rgba(0, 95, 184, .12);
+    color: var(--accent);
+    border-color: rgba(0, 95, 184, .25);
+}
+
+.shuttle-empty {
+    padding: var(--space-6) var(--space-4);
+    text-align: center;
+    font-size: 12px;
+    line-height: 1.7;
+    color: var(--text-tertiary);
+}
+
+/* ── 左列行 ─────────────────────────────────────────────── */
+.shuttle-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: 5px var(--space-2);
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+    color: var(--text-primary);
+    cursor: pointer;
+    user-select: none;
+}
+
+.shuttle-row:hover { background: rgba(127, 127, 127, .12); }
+.shuttle-row.selected { background: rgba(0, 95, 184, .12); }
+
+.shuttle-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+}
+
+/* ── 右列行（带排名与测速结果） ─────────────────────────── */
+.pool-row {
+    display: grid;
+    grid-template-columns: 16px 22px minmax(0, 1fr) 58px 54px 64px 18px 18px 18px;
+    align-items: center;
+    gap: var(--space-1);
+    padding: 5px var(--space-2);
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+    color: var(--text-primary);
+    cursor: default;
+}
+
+.pool-row:hover { background: rgba(127, 127, 127, .12); }
+
+.pool-row .shuttle-name { flex: none; }
+
+.pool-rank {
+    font-family: var(--font-mono);
+    color: var(--text-tertiary);
+    text-align: right;
+}
+
+.pool-rank.is-none { opacity: .45; }
+
+.pool-metric {
+    font-family: var(--font-mono);
+    text-align: right;
+    color: var(--text-secondary);
+}
+
+.pool-row.is-stale .pool-metric { color: var(--warning); }
+
+.pool-status { text-align: center; }
+
+.pool-remove {
+    padding: 0;
+    background: none;
+    border: none;
+    color: var(--text-tertiary);
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.pool-remove:hover { color: var(--error); }
+.pool-remove:disabled { opacity: .3; cursor: not-allowed; }
+
+.pool-probe-one {
+    padding: 0;
+    background: none;
+    border: none;
+    color: var(--text-tertiary);
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    opacity: .7;
+}
+
+.pool-probe-one:hover { color: var(--accent); opacity: 1; }
+.pool-probe-one:disabled { opacity: .3; cursor: not-allowed; }
+
+/* ── 状态徽标 ───────────────────────────────────────────── */
+.pool-badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 9px;
+    font-size: 11px;
+    line-height: 15px;
+    white-space: nowrap;
+}
+
+.pool-badge.ok    { background: var(--success-bg); color: var(--success); }
+.pool-badge.warn  { background: var(--warning-bg); color: var(--warning); }
+.pool-badge.err   { background: var(--error-bg);   color: var(--error); }
+.pool-badge.muted { background: rgba(127, 127, 127, .16); color: var(--text-tertiary); }
+.pool-badge.demoted {
+    background: var(--warning-bg);
+    color: var(--warning);
+    border: 1px dashed rgba(156, 95, 0, .45);
+}
+
+.btn:disabled,
+.btn[disabled] {
+    opacity: .45;
+    cursor: not-allowed;
+}
+
+/* ── 响应式 ─────────────────────────────────────────────── */
+@media (max-width: 1100px) {
+    .pool-metric-tps { display: none; }
+
+    .pool-row {
+        grid-template-columns: 16px 22px minmax(0, 1fr) 58px 64px 18px 18px 18px;
+    }
+}
+
+@media (max-width: 900px) {
+    .shuttle {
+        grid-template-columns: 1fr;
+    }
+
+    .shuttle-list { height: 220px; }
+
+    .shuttle-col-head { flex-wrap: wrap; }
+
+    .shuttle-search {
+        width: 100%;
+        margin-left: 0;
+    }
+}

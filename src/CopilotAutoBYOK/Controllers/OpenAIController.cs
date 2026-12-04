@@ -11,14 +11,20 @@ public class OpenAIController : ControllerBase
 {
     private readonly IProxyService _proxyService;
     private readonly IConfigService _configService;
+    private readonly IModelRanker _ranker;
+    private readonly IPoolService _poolService;
     private readonly ILogger<OpenAIController> _logger;
 
     public OpenAIController(IProxyService proxyService, 
                             IConfigService configService, 
+                            IModelRanker ranker,
+                            IPoolService poolService,
                             ILogger<OpenAIController> logger)
     {
         _proxyService = proxyService;
         _configService = configService;
+        _ranker = ranker;
+        _poolService = poolService;
         _logger = logger;
     }
 
@@ -116,6 +122,11 @@ public class OpenAIController : ControllerBase
                 // 兜底清理，此时内层流已被 _disposed 标记为已释放，为空操作
                 response.Content.Dispose();
             }
+        }
+        catch (ModelUnavailableException ex)
+        {
+            _logger.LogWarning("fast-copilot unavailable: {Message}", ex.Message);
+            await WriteModelUnavailableAsync(ex);
         }
         catch (Exception ex)
         {
@@ -232,6 +243,11 @@ public class OpenAIController : ControllerBase
                 response.Content.Dispose();
             }
         }
+        catch (ModelUnavailableException ex)
+        {
+            _logger.LogWarning("fast-copilot unavailable: {Message}", ex.Message);
+            await WriteModelUnavailableAsync(ex);
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error in OpenAI proxy");
@@ -278,6 +294,41 @@ public class OpenAIController : ControllerBase
             ["anthropic_current_provider_id"] = config.AutoCopilot.AnthropicCurrentProviderId
         });
 
+        // fast-copilot：按候选池排名路由，且不再回退 auto-copilot。
+        // 因此只有在池中存在启用且未配置错误的条目时，才对外暴露这个模型。
+        var poolItems = _poolService.GetItems();
+        var fastSupportedEndpointTypes = new List<string>();
+        var fastCurrent = new Dictionary<string, string>();
+
+        foreach (var type in new[] { "openai", "anthropic" })
+        {
+            var hasUsableEntry = poolItems.Any(i =>
+                string.Equals(i.ProviderType, type, StringComparison.OrdinalIgnoreCase) &&
+                i.Enabled &&
+                i.Status is not ("misconfigured" or "orphaned"));
+
+            if (!hasUsableEntry)
+                continue;
+
+            fastSupportedEndpointTypes.Add(type);
+            fastCurrent[$"{type}_current_model"] = DescribeFastCurrent(type);
+        }
+
+        if (fastSupportedEndpointTypes.Count > 0)
+        {
+            var fastModel = new Dictionary<string, object>
+            {
+                ["id"] = "fast-copilot",
+                ["object"] = "model",
+                ["owned_by"] = "autocopilot",
+                ["supported_endpoint_types"] = fastSupportedEndpointTypes
+            };
+            foreach (var pair in fastCurrent)
+                fastModel[pair.Key] = pair.Value;
+
+            models.Add(fastModel);
+        }
+
         foreach (var provider in config.Providers)
         {
             var supportedEndpointTypes = string.IsNullOrWhiteSpace(provider.Type)
@@ -297,5 +348,38 @@ public class OpenAIController : ControllerBase
         }
 
         return Ok(new { data = models, @object = "list" });
+    }
+
+    /// <summary>fast-copilot 当前会路由到哪个模型；没有可用候选时如实告知（不再回退 auto-copilot）。</summary>
+    private string DescribeFastCurrent(string type)
+    {
+        var top = _ranker.GetRanking(type).FirstOrDefault();
+        if (top == null)
+            return "无可用模型";
+
+        var provider = _configService.GetProvider(top.ProviderId);
+        return provider == null ? top.Model : $"{provider.Name},{top.Model}";
+    }
+
+    /// <summary>503 + Retry-After，让客户端知道是"暂时不可用"而不是请求写错了。</summary>
+    private async Task WriteModelUnavailableAsync(ModelUnavailableException ex)
+    {
+        if (Response.HasStarted)
+            return;
+
+        Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+        Response.ContentType = "application/json";
+
+        if (ex.RetryAfter.HasValue)
+            Response.Headers["Retry-After"] = Math.Ceiling(ex.RetryAfter.Value.TotalSeconds).ToString("0");
+
+        await Response.WriteAsync(JsonSerializer.Serialize(new
+        {
+            error = new
+            {
+                message = ex.Message,
+                type = "model_unavailable"
+            }
+        }));
     }
 }

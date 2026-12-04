@@ -39,6 +39,8 @@ public class ProxyService : IProxyService
     private readonly IConfigService _configService;
     private readonly IMetricsService _metricsService;
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly IModelResolver _resolver;
+    private readonly IModelRanker _ranker;
     private readonly ILogger<ProxyService> _logger;
     // 实际用的根本就不是下面这些模型，预置价格毫无用处
     internal static readonly Dictionary<string, (double input, double output)> Pricing = new()
@@ -58,11 +60,15 @@ public class ProxyService : IProxyService
         IConfigService configService,
         IMetricsService metricsService,
         IHttpClientFactory httpClientFactory,
+        IModelResolver resolver,
+        IModelRanker ranker,
         ILogger<ProxyService> logger)
     {
         _configService = configService;
         _metricsService = metricsService;
         _httpClientFactory = httpClientFactory;
+        _resolver = resolver;
+        _ranker = ranker;
         _logger = logger;
     }
 
@@ -84,87 +90,119 @@ public class ProxyService : IProxyService
 
         try
         {
-            // Resolve AutoCopilot or an explicit providerName,modelName binding.
-            string targetModel = requestedModel;
-            string targetProviderId = "";
-            string targetProviderType = protocol;
+            // auto-copilot / fast-copilot / providerName,modelName 的解析统一交给 ModelResolver。
+            // fast-copilot 会返回按排名排列的多个候选，需要逐个尝试。
+            var resolution = _resolver.Resolve(requestedModel, protocol, config);
+            var failedAttempts = new List<string>();
 
-            if (requestedModel.Equals("auto-copilot", StringComparison.OrdinalIgnoreCase))
-            {
-                // 要解析 AnthropicCurrentModel/OpenAICurrentModel 获取实际的 modelName
-                if ("anthropic".Equals(protocol, StringComparison.OrdinalIgnoreCase))
-                {
-                    targetModel = config.AutoCopilot.AnthropicCurrentModel.Split(',')[1];
-                    targetProviderId = config.AutoCopilot.AnthropicCurrentProviderId;
-                }
-                else
-                {
-                    targetModel = config.AutoCopilot.OpenAICurrentModel.Split(',')[1];
-                    targetProviderId = config.AutoCopilot.OpenAICurrentProviderId;
-                }
-
-                if (string.IsNullOrWhiteSpace(targetModel) || string.IsNullOrWhiteSpace(targetProviderId))
-                {
-                    throw new InvalidOperationException($"AutoCopilot binding is not configured for protocol '{protocol}'.");
-                }
-
-                _logger.LogInformation("AutoCopilot resolved: protocol={Protocol}, model={TargetModel}, providerId={TargetProviderId}", protocol, targetModel, targetProviderId);
-            }
-            else
-            {
-                var commaIndex = requestedModel.IndexOf(',');
-                if (commaIndex <= 0 || commaIndex == requestedModel.Length - 1)
-                {
-                    throw new InvalidOperationException("Model name must use 'provider,model' format, or 'auto-copilot'.");
-                }
-
-                var requestedProviderName = requestedModel[..commaIndex].Trim();
-                targetModel = requestedModel[(commaIndex + 1)..].Trim();
-
-                if (string.IsNullOrEmpty(requestedProviderName) || string.IsNullOrEmpty(targetModel))
-                {
-                    throw new InvalidOperationException("Model name must use 'providerName,modelName' format, or 'auto-copilot'.");
-                }
-
-                var explicitProvider = config.Providers.FirstOrDefault(p =>
-                    string.Equals(p.Name, requestedProviderName, StringComparison.OrdinalIgnoreCase));
-
-                if (explicitProvider == null)
-                {
-                    throw new InvalidOperationException($"Provider '{requestedProviderName}' not found for model '{requestedModel}'.");
-                }
-
-                if (!explicitProvider.Models.Contains(targetModel, StringComparer.Ordinal))
-                {
-                    throw new InvalidOperationException($"Model '{targetModel}' is not configured under provider '{explicitProvider.Name}'.");
-                }
-
-                targetProviderId = explicitProvider.Id;
-            }
-
-            // Resolve provider
+            HttpResponseMessage? response = null;
             ProviderConfig? provider = null;
-            if (!string.IsNullOrEmpty(targetProviderId))
+            var targetModel = "";
+            var targetProviderType = protocol;
+            Stream? peekedStream = null;
+            byte[]? peekedPrefix = null;
+
+            for (var index = 0; index < resolution.Targets.Count; index++)
             {
-                provider = config.Providers.FirstOrDefault(p => p.Id == targetProviderId);
-                if (provider != null) targetProviderType = provider.Type;
+                var target = resolution.Targets[index];
+                var isLast = index == resolution.Targets.Count - 1;
+
+                var candidateProvider = config.Providers.FirstOrDefault(p => p.Id == target.ProviderId);
+                if (candidateProvider == null)
+                {
+                    failedAttempts.Add($"{target.ProviderId},{target.Model}:provider-not-found");
+                    continue;
+                }
+
+                // 每次尝试都必须重建 HttpRequestMessage（不可复用）
+                var forwardRequest = await BuildForwardRequestAsync(request, pathAndQuery, bodyText, candidateProvider, target.Model, candidateProvider.Type);
+                var client = _httpClientFactory.CreateClient("ProxyClient");
+
+                HttpResponseMessage candidate;
+                try
+                {
+                    candidate = await client.SendAsync(forwardRequest, HttpCompletionOption.ResponseHeadersRead);
+                }
+                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
+                {
+                    // DNS 解析失败 / 连接被拒 / TLS 握手失败 / 请求超时：都说明这个候选现在不可用，
+                    // 和 429/5xx 一样冷却并换下一个。
+                    failedAttempts.Add($"{candidateProvider.Name},{target.Model}:{ex.GetType().Name}");
+                    _ranker.ReportFailure(candidateProvider.Id, target.Model, ModelFailureKind.Transient);
+                    _logger.LogWarning(ex, "Candidate unreachable ({Provider},{Model}), trying next",
+                        candidateProvider.Name, target.Model);
+
+                    if (!isLast)
+                        continue;
+
+                    throw;
+                }
+
+                // 429/5xx（临时失败）与 401/403/404（key 失效 / 模型不存在）都算"这个候选现在不能用"：
+                // 一律记冷却，有后备就换下一个。最后一个候选也要记，
+                // 否则"只剩一个候选"时每次请求都会先撞一次已知失败的模型。
+                var failure = ClassifyFailure(candidate.StatusCode);
+                if (failure.HasValue)
+                {
+                    failedAttempts.Add($"{candidateProvider.Name},{target.Model}:{(int)candidate.StatusCode}");
+                    _ranker.ReportFailure(candidateProvider.Id, target.Model, failure.Value);
+                }
+
+                if (failure.HasValue && !isLast)
+                {
+                    _logger.LogWarning(
+                        "Candidate failed ({Provider},{Model} -> {Status}, {Kind}), trying next",
+                        candidateProvider.Name, target.Model, (int)candidate.StatusCode, failure.Value);
+                    candidate.Dispose();
+                    continue;
+                }
+
+                // 流式：预读首个 SSE 事件，识别“200 + 流内报错”
+                if (!isLast && isStreaming && candidate.IsSuccessStatusCode)
+                {
+                    var peek = await PeekFirstSseEventAsync(candidate);
+                    if (peek.IsError)
+                    {
+                        failedAttempts.Add($"{candidateProvider.Name},{target.Model}:stream-error");
+                        _logger.LogWarning(
+                            "Candidate returned in-stream error ({Provider},{Model}): {Error}",
+                            candidateProvider.Name, target.Model, peek.Error);
+                        _ranker.ReportFailure(candidateProvider.Id, target.Model, ModelFailureKind.Transient);
+                        candidate.Dispose();
+                        continue;
+                    }
+
+                    peekedStream = peek.Stream;
+                    peekedPrefix = peek.Prefix;
+                }
+
+                response = candidate;
+                provider = candidateProvider;
+                targetModel = target.Model;
+                targetProviderType = candidateProvider.Type;
+
+                // 成功一次就清空失败计数，让冷却时长回到 30s 起步
+                if (candidate.IsSuccessStatusCode)
+                    _ranker.ReportSuccess(candidateProvider.Id, target.Model);
+
+                break;
             }
 
-            if (provider == null)
+            if (response == null || provider == null)
             {
-                throw new InvalidOperationException($"No provider resolved for model '{requestedModel}'.");
+                throw new InvalidOperationException(
+                    $"No reachable provider for model '{requestedModel}'. Attempts: {string.Join("; ", failedAttempts)}");
+            }
+
+            if (resolution.IsFastCopilot)
+            {
+                _ranker.RecordRouted(targetProviderType, provider.Id, targetModel);
+                _logger.LogInformation("fast-copilot routed to {Provider},{Model}", provider.Name, targetModel);
             }
 
             metrics.Provider = provider.Name;
             metrics.ProviderId = provider.Id;
             metrics.ActualModel = targetModel;
-
-            // Build forward request with full passthrough
-            var forwardRequest = await BuildForwardRequestAsync(request, pathAndQuery, bodyText, provider, targetModel, targetProviderType);
-
-            // Send request
-            var client = _httpClientFactory.CreateClient("ProxyClient");
-            var response = await client.SendAsync(forwardRequest, HttpCompletionOption.ResponseHeadersRead);
             metrics.LatencyMs = stopwatch.ElapsedMilliseconds;
             metrics.StatusCode = (int)response.StatusCode;
 
@@ -173,7 +211,10 @@ public class ProxyService : IProxyService
             {
                 // For streaming, wrap the response stream with MetricsCollectingStream
                 // so we can collect usage data while still allowing the caller to read the stream.
-                var originalStream = await response.Content.ReadAsStreamAsync();
+                // fast-copilot 预读过的字节必须回填，否则会丢首个事件。
+                var originalStream = peekedStream ?? await response.Content.ReadAsStreamAsync();
+                if (peekedPrefix is { Length: > 0 })
+                    originalStream = new PrefixedStream(peekedPrefix, originalStream);
 #if ENABLE_DIAGNOSE_STREAM
                 // 诊断：抓取 mimo 原始响应（进 ToolCallXmlStripStream 之前）
                 var diagRaw = new DiagnoseStream(originalStream, "RAW", _logger);
@@ -227,6 +268,16 @@ public class ProxyService : IProxyService
 
             return response;
         }
+        catch (ModelUnavailableException ex)
+        {
+            // fast-copilot 无可用候选：按 503 记录，便于指标页区分"客户端错误"与"上游不可用"
+            metrics.Error = ex.Message;
+            metrics.IsSuccess = false;
+            metrics.StatusCode = 503;
+            metrics.TotalDurationMs = stopwatch.ElapsedMilliseconds;
+            metrics.EstimatedCost = CalculateCost(metrics);
+            throw;
+        }
         catch (Exception ex)
         {
             metrics.Error = ex.Message;
@@ -255,17 +306,10 @@ public class ProxyService : IProxyService
 
     private async Task<HttpRequestMessage> BuildForwardRequestAsync(HttpRequestMessage original, string pathAndQuery, string bodyText, ProviderConfig provider, string model, string providerType)
     {
-        // Build target URL preserving path and query
-        // Avoid duplicate path segments if base URL already contains /v1
-        var targetBase = provider.BaseUrl.TrimEnd('/');
-        var path = pathAndQuery;
-        if (targetBase.EndsWith("/v1", StringComparison.OrdinalIgnoreCase) && path.StartsWith("/v1", StringComparison.OrdinalIgnoreCase))
-        {
-            path = path.Substring("/v1".Length);
-        }
-        var targetUrl = $"{targetBase}{path}";
+        // Build target URL preserving path and query (与测速共用同一套拼接规则)
+        var targetUrl = UpstreamUrl.Build(provider.BaseUrl, pathAndQuery);
 
-        _logger.LogDebug("Target URL: {TargetUrl} (base={Base}, path={Path})", targetUrl, targetBase, path);
+        _logger.LogDebug("Target URL: {TargetUrl} (base={Base}, path={Path})", targetUrl, provider.BaseUrl, pathAndQuery);
 
         var forwardRequest = new HttpRequestMessage(original.Method, targetUrl);
 
@@ -541,6 +585,217 @@ public class ProxyService : IProxyService
     //    var outputCost = (metrics.CompletionTokens / 1_000_000.0) * price.output;
     //    return Math.Round(inputCost + outputCost, 6);
     //}
+
+    /// <summary>
+    /// 429/5xx 属于临时失败；401/403/404 属于配置失效（key 被吊销、模型下架），
+    /// 两类都要换下一个候选。其余 4xx（如 400 参数错误）是请求本身的问题，换模型也没用，原样返回。
+    /// </summary>
+    private static ModelFailureKind? ClassifyFailure(System.Net.HttpStatusCode status)
+    {
+        if (status == System.Net.HttpStatusCode.TooManyRequests || (int)status >= 500)
+            return ModelFailureKind.Transient;
+
+        if (status is System.Net.HttpStatusCode.Unauthorized
+            or System.Net.HttpStatusCode.Forbidden
+            or System.Net.HttpStatusCode.NotFound)
+        {
+            return ModelFailureKind.Configuration;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// 预读第一个 SSE 事件（最多 64KB），用于识别“HTTP 200 但流里是 error 事件”的中转。
+    /// 读出的字节必须由调用方用 PrefixedStream 回填，否则首个事件会丢失。
+    /// 超时/异常都按“该候选不可用”处理：此时流状态已不可信，只能换下一个。
+    /// </summary>
+    private async Task<(byte[] Prefix, Stream? Stream, bool IsError, string? Error)> PeekFirstSseEventAsync(
+        HttpResponseMessage response)
+    {
+        var prefix = new List<byte>(1024);
+        try
+        {
+            var stream = await response.Content.ReadAsStreamAsync();
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var buffer = new byte[4096];
+
+            while (prefix.Count < 64 * 1024)
+            {
+                var read = await stream.ReadAsync(buffer, 0, buffer.Length, cts.Token);
+                if (read <= 0)
+                    break;
+
+                prefix.AddRange(buffer.AsSpan(0, read).ToArray());
+                if (ContainsEventBoundary(prefix))
+                    break;
+            }
+
+            if (IsErrorEvent(prefix, out var error))
+                return (prefix.ToArray(), null, true, error);
+
+            return (prefix.ToArray(), stream, false, null);
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogWarning("Peek first SSE event timed out, candidate abandoned");
+            return (prefix.ToArray(), null, true, "首个事件超时（20s）");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Peek first SSE event failed, candidate abandoned");
+            return (prefix.ToArray(), null, true, ex.Message);
+        }
+    }
+
+    private static bool ContainsEventBoundary(List<byte> buffer)
+    {
+        for (var i = 1; i < buffer.Count; i++)
+        {
+            if (buffer[i] != (byte)'\n')
+                continue;
+            if (buffer[i - 1] == (byte)'\n')
+                return true; // \n\n
+            if (buffer[i - 1] == (byte)'\r' && i >= 3 && buffer[i - 2] == (byte)'\n' && buffer[i - 3] == (byte)'\r')
+                return true; // \r\n\r\n
+        }
+        return false;
+    }
+
+    private static bool IsErrorEvent(List<byte> prefix, out string? errorMessage)
+    {
+        errorMessage = null;
+        if (prefix.Count == 0)
+            return false;
+
+        var text = Encoding.UTF8.GetString(prefix.ToArray());
+        foreach (var rawLine in text.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0)
+                continue;
+
+            if (line.StartsWith("event:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (line.AsSpan(6).Trim().Equals("error", StringComparison.OrdinalIgnoreCase))
+                {
+                    errorMessage = line;
+                    return true;
+                }
+                continue;
+            }
+
+            if (!line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var data = line[5..].Trim();
+            if (data.Length == 0 || data == "[DONE]")
+                continue;
+
+            try
+            {
+                using var doc = JsonDocument.Parse(data);
+                var root = doc.RootElement;
+
+                if (root.ValueKind == JsonValueKind.Object)
+                {
+                    if (root.TryGetProperty("error", out var error))
+                    {
+                        errorMessage = error.ToString();
+                        return true;
+                    }
+
+                    if (root.TryGetProperty("type", out var type) &&
+                        type.ValueKind == JsonValueKind.String &&
+                        string.Equals(type.GetString(), "error", StringComparison.OrdinalIgnoreCase))
+                    {
+                        errorMessage = data;
+                        return true;
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+                // 单行不是完整 JSON，忽略
+            }
+        }
+
+        return false;
+    }
+}
+
+/// <summary>
+/// 把预先读出的字节拼回流的头部，用于 fast-copilot 的 SSE 预读。
+/// </summary>
+internal sealed class PrefixedStream : Stream
+{
+    private readonly byte[] _prefix;
+    private readonly Stream _inner;
+    private int _position;
+
+    public PrefixedStream(byte[] prefix, Stream inner)
+    {
+        _prefix = prefix;
+        _inner = inner;
+    }
+
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    public override void Flush() { }
+
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        if (_position < _prefix.Length)
+        {
+            var n = Math.Min(count, _prefix.Length - _position);
+            Array.Copy(_prefix, _position, buffer, offset, n);
+            _position += n;
+            return n;
+        }
+
+        return _inner.Read(buffer, offset, count);
+    }
+
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (_position < _prefix.Length)
+        {
+            var n = Math.Min(buffer.Length, _prefix.Length - _position);
+            _prefix.AsMemory(_position, n).CopyTo(buffer);
+            _position += n;
+            return ValueTask.FromResult(n);
+        }
+
+        return _inner.ReadAsync(buffer, cancellationToken);
+    }
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            _inner.Dispose();
+        base.Dispose(disposing);
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        await _inner.DisposeAsync();
+        await base.DisposeAsync();
+    }
 }
 
 /// <summary>

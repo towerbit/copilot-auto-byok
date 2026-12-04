@@ -115,6 +115,11 @@ public class AnthropicController : ControllerBase
                 response.Content.Dispose();
             }
         }
+        catch (ModelUnavailableException ex)
+        {
+            _logger.LogWarning("fast-copilot unavailable: {Message}", ex.Message);
+            await WriteModelUnavailableAsync(ex);
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error in Anthropic proxy");
@@ -125,5 +130,28 @@ public class AnthropicController : ControllerBase
                 await Response.WriteAsync(System.Text.Json.JsonSerializer.Serialize(new { error = new { message = ex.Message, type = "proxy_error" } }));
             }
         }
+    }
+
+    /// <summary>Anthropic 协议的错误信封：503 + Retry-After，通知客户端稍后重试。</summary>
+    private async Task WriteModelUnavailableAsync(ModelUnavailableException ex)
+    {
+        if (Response.HasStarted)
+            return;
+
+        Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+        Response.ContentType = "application/json";
+
+        if (ex.RetryAfter.HasValue)
+            Response.Headers["Retry-After"] = Math.Ceiling(ex.RetryAfter.Value.TotalSeconds).ToString("0");
+
+        await Response.WriteAsync(JsonSerializer.Serialize(new
+        {
+            type = "error",
+            error = new
+            {
+                type = "api_error",
+                message = ex.Message
+            }
+        }));
     }
 }

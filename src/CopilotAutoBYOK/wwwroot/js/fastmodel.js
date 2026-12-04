@@ -1,0 +1,727 @@
+// ===== 快速模型（候选池 / 手动测速 / fast-copilot） =====
+// 依赖 config.js 提供的 API_BASE / showToast。
+// 左列 = 该类型下提供商的可见模型（由后端 /api/pool/candidates 计算，与工作台绑定下拉同口径）
+// 右列 = 已加入候选池的模型 + 最近测速结果，按服务端排名顺序展示。
+
+const FAST_TYPES = ['openai', 'anthropic'];
+
+const fastState = {
+    pool: null,
+    candidates: { openai: [], anthropic: [] },
+    selected: { openai: new Set(), anthropic: new Set() },
+    poolSelected: { openai: new Set(), anthropic: new Set() },
+    pollTimer: null,
+    cancelling: false,
+    loaded: false
+};
+
+// 池/候选条目的唯一键：用 encodeURIComponent 保证可安全放进 HTML 属性
+function encKey(providerId, model) {
+    return encodeURIComponent(providerId) + '|' + encodeURIComponent(model);
+}
+
+function decKey(key) {
+    const idx = key.indexOf('|');
+    return {
+        providerId: decodeURIComponent(key.slice(0, idx)),
+        model: decodeURIComponent(key.slice(idx + 1))
+    };
+}
+
+// config.js 的 escapeHtml 不转义引号，属性值需要单独处理
+function fEsc(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    if (!document.getElementById('fastmodel')) return;
+    bindFastModelEvents();
+    initFastModel();
+});
+
+function bindFastModelEvents() {
+    FAST_TYPES.forEach(type => {
+        const candList = document.getElementById(`candList-${type}`);
+        if (candList) {
+            candList.addEventListener('change', e => {
+                if (!e.target.matches('input[type="checkbox"]')) return;
+                const row = e.target.closest('.shuttle-row');
+                if (!row) return;
+                toggleCandidate(type, row.dataset.key, e.target.checked);
+            });
+            candList.addEventListener('dblclick', e => {
+                const row = e.target.closest('.shuttle-row');
+                if (!row || isTypeLocked(type)) return;
+                addItems(type, [row.dataset.key]);
+            });
+        }
+
+        const poolList = document.getElementById(`poolList-${type}`);
+        if (!poolList) return;
+
+        poolList.addEventListener('change', e => {
+            const row = e.target.closest('.pool-row');
+            if (!row) return;
+
+            if (e.target.classList.contains('pool-select')) {
+                togglePoolSelection(type, row.dataset.key, e.target.checked);
+            } else if (e.target.classList.contains('pool-enabled')) {
+                setEnabled(type, row.dataset.key, e.target.checked);
+            }
+        });
+
+        poolList.addEventListener('click', e => {
+            const row = e.target.closest('.pool-row');
+            if (!row) return;
+
+            if (e.target.classList.contains('pool-remove')) {
+                removeItems(type, [row.dataset.key]);
+            } else if (e.target.classList.contains('pool-probe-one')) {
+                probeOne(row.dataset.key);
+            }
+        });
+
+        poolList.addEventListener('dblclick', e => {
+            if (e.target.closest('input') || e.target.closest('button')) return;
+            const row = e.target.closest('.pool-row');
+            if (row) removeItems(type, [row.dataset.key]);
+        });
+    });
+}
+
+async function initFastModel() {
+    await Promise.all([refreshPool(), refreshCandidates('openai'), refreshCandidates('anthropic')]);
+    fastState.loaded = true;
+    renderAll();
+    if (fastState.pool?.probe?.running) startPolling();
+}
+
+/// 刷新“快速模型”页的数据：候选池、两种类型的可添加列表、当前映射。
+/// 只读，测速进行中也可以点。
+async function refreshFastModel() {
+    const btn = document.getElementById('fastRefreshBtn');
+    if (btn) btn.disabled = true;
+
+    try {
+        const [poolOk] = await Promise.all([
+            refreshPool(),
+            refreshCandidates('openai'),
+            refreshCandidates('anthropic')
+        ]);
+
+        fastState.loaded = true;
+        renderAll();
+
+        if (fastState.pool?.probe?.running) startPolling();
+        if (poolOk) showToast('已刷新');
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+// ===== 数据加载 =====
+
+async function refreshPool() {
+    try {
+        const res = await fetch(`${API_BASE}/pool`);
+        if (!res.ok) throw new Error('加载候选池失败');
+        fastState.pool = await res.json();
+        return true;
+    } catch (e) {
+        showToast(e.message, 'error');
+        return false;
+    }
+}
+
+async function refreshCandidates(type) {
+    try {
+        const res = await fetch(`${API_BASE}/pool/candidates?type=${type}`);
+        fastState.candidates[type] = res.ok ? await res.json() : [];
+    } catch {
+        fastState.candidates[type] = [];
+    }
+}
+
+// ===== 渲染 =====
+
+function isTypeLocked(type) {
+    const probe = fastState.pool?.probe;
+    if (!probe || !probe.running) return false;
+    return !probe.type || probe.type === type;
+}
+
+function renderAll() {
+    if (!fastState.loaded) return;
+    FAST_TYPES.forEach(renderPanel);
+    renderProbeModal();
+}
+
+/// 测速进度用弹窗 + 进度条展示，取消入口也在弹窗里
+function renderProbeModal() {
+    const modal = document.getElementById('probeModal');
+    if (!modal) return;
+
+    const probe = fastState.pool?.probe || {};
+    const running = !!probe.running;
+    const cancelling = fastState.cancelling || probe.cancelling;
+
+    if (running) {
+        const total = probe.total ?? 0;
+        const done = probe.done ?? 0;
+        const percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+
+        modal.style.display = 'flex';
+        document.getElementById('probeTitle').textContent = cancelling ? '正在取消…' : '测速中…';
+        document.getElementById('probeTarget').textContent =
+            probe.type === 'openai' ? 'OpenAI 协议'
+                : probe.type === 'anthropic' ? 'Anthropic 协议'
+                    : '全部协议';
+        document.getElementById('probeCounter').textContent = `${done} / ${total}`;
+        document.getElementById('probePercent').textContent = `${percent}%`;
+        document.getElementById('probeFill').style.width = `${percent}%`;
+        document.getElementById('probeCancelBtn').disabled = cancelling;
+    } else {
+        modal.style.display = 'none';
+    }
+
+    FAST_TYPES.forEach(type => {
+        const locked = isTypeLocked(type);
+        const probeBtn = document.getElementById(`poolProbe-${type}`);
+        if (probeBtn) {
+            probeBtn.disabled = running;
+            const label = probeBtn.querySelector('.probe-btn-label');
+            if (label) label.textContent = locked ? '测速中…' : '测速';
+        }
+
+        const panel = document.getElementById(`poolPanel-${type}`);
+        if (panel) panel.classList.toggle('locked', locked);
+    });
+}
+
+function renderPanel(type) {
+    const sortSelect = document.getElementById(`poolSort-${type}`);
+    const sortBy = fastState.pool?.settings?.[type]?.sortBy || 'ttft';
+    if (sortSelect && sortSelect.value !== sortBy) sortSelect.value = sortBy;
+
+    const currentEl = document.getElementById(`poolCurrent-${type}`);
+    if (currentEl) currentEl.innerHTML = renderCurrent(type);
+
+    renderCandidates(type);
+    renderPool(type);
+}
+
+function renderCurrent(type) {
+    const current = fastState.pool?.current?.[type];
+    if (!current) return '当前映射：<span class="pool-current-none">未配置</span>';
+
+    // fast-copilot 不再回退 auto-copilot：无可用候选时直接展示不可用及原因
+    if (current.source === 'unavailable') {
+        const title = current.reason ? ` title="${fEsc(current.reason)}"` : '';
+        return `当前映射：<span class="pool-badge err"${title}>无可用模型</span>`;
+    }
+
+    const name = fEsc(current.qualified || current.model);
+
+    const metrics = [];
+    if (current.ttftMs) metrics.push(`TTFT ${current.ttftMs}ms`);
+    if (current.tps) metrics.push(`${Number(current.tps).toFixed(1)} tok/s`);
+    const tail = metrics.length ? ` <span class="pool-current-metric">${metrics.join(' · ')}</span>` : '';
+
+    return `当前映射：${name}${tail}`;
+}
+
+function poolItemsOf(type) {
+    return (fastState.pool?.items || []).filter(i => i.providerType === type);
+}
+
+function orderedPoolItems(type) {
+    const ranking = fastState.pool?.rankings?.[type] || [];
+    const rankMap = new Map();
+    ranking.forEach((r, index) => rankMap.set(encKey(r.providerId, r.model), index + 1));
+
+    return poolItemsOf(type)
+        .map(item => ({ ...item, rank: rankMap.get(encKey(item.providerId, item.model)) || null }))
+        .sort((a, b) => {
+            if (a.rank && b.rank) return a.rank - b.rank;
+            if (a.rank) return -1;
+            if (b.rank) return 1;
+            return new Date(a.addedAt) - new Date(b.addedAt);
+        });
+}
+
+function renderCandidates(type) {
+    const container = document.getElementById(`candList-${type}`);
+    if (!container) return;
+
+    const search = (document.getElementById(`candSearch-${type}`)?.value || '').trim().toLowerCase();
+    const inPool = new Set(poolItemsOf(type).map(i => encKey(i.providerId, i.model)));
+
+    // 左右互斥：已经在池里的不再出现在左列
+    const available = fastState.candidates[type].filter(c => !inPool.has(encKey(c.providerId, c.model)));
+    const list = available.filter(c => !search || (c.qualified || '').toLowerCase().includes(search));
+
+    // 只清理“已加入池子 / 已不存在”的选中项，搜索过滤不影响已选
+    const availableKeys = new Set(available.map(c => encKey(c.providerId, c.model)));
+    Array.from(fastState.selected[type]).forEach(key => {
+        if (!availableKeys.has(key)) fastState.selected[type].delete(key);
+    });
+
+    document.getElementById(`candCount-${type}`).textContent = list.length;
+
+    if (list.length === 0) {
+        const emptyText = fastState.candidates[type].length === 0
+            ? '该类型下没有可添加的模型。请到「提供商管理」确认已添加对应类型的提供商，并勾选了可见模型。'
+            : available.length === 0
+                ? '该类型下的模型已全部加入候选池'
+                : '没有匹配的模型';
+        container.innerHTML = `<div class="shuttle-empty">${fEsc(emptyText)}</div>`;
+        syncCandidateFooter(type);
+        return;
+    }
+
+    const locked = isTypeLocked(type);
+    container.innerHTML = list.map(c => {
+        const key = encKey(c.providerId, c.model);
+        const checked = fastState.selected[type].has(key);
+        return `<label class="shuttle-row${checked ? ' selected' : ''}" data-key="${fEsc(key)}">
+            <input type="checkbox" ${checked ? 'checked' : ''} ${locked ? 'disabled' : ''}>
+            <span class="shuttle-name" title="${fEsc(c.qualified)}">${fEsc(c.qualified)}</span>
+        </label>`;
+    }).join('');
+
+    syncCandidateFooter(type);
+}
+
+function renderPool(type) {
+    const container = document.getElementById(`poolList-${type}`);
+    if (!container) return;
+
+    const ordered = orderedPoolItems(type);
+    const search = (document.getElementById(`poolSearch-${type}`)?.value || '').trim().toLowerCase();
+    const list = ordered.filter(i => !search || (i.qualified || '').toLowerCase().includes(search));
+
+    document.getElementById(`poolCount-${type}`).textContent = ordered.length;
+
+    if (list.length === 0) {
+        const emptyText = ordered.length === 0
+            ? '候选池为空，请从左侧添加模型'
+            : '没有匹配的模型';
+        container.innerHTML = `<div class="shuttle-empty">${fEsc(emptyText)}</div>`;
+        syncPoolFooter(type);
+        return;
+    }
+
+    const locked = isTypeLocked(type);
+    container.innerHTML = list.map(item => {
+        const key = encKey(item.providerId, item.model);
+        const selected = fastState.poolSelected[type].has(key);
+        const ttft = item.ttftMs ? `${item.ttftMs}ms` : '—';
+        const tps = item.tps ? Number(item.tps).toFixed(1) : '—';
+        const stale = item.stale && item.lastProbeAt ? ' is-stale' : '';
+
+        return `<div class="pool-row${stale}" data-key="${fEsc(key)}">
+            <input type="checkbox" class="pool-select" ${selected ? 'checked' : ''} ${locked ? 'disabled' : ''}>
+            <span class="pool-rank${item.rank ? '' : ' is-none'}">${item.rank || '—'}</span>
+            <span class="shuttle-name" title="${fEsc(item.qualified)}">${fEsc(item.qualified)}</span>
+            <span class="pool-metric">${ttft}</span>
+            <span class="pool-metric pool-metric-tps">${tps}</span>
+            <span class="pool-status">${renderStatus(item)}</span>
+            <input type="checkbox" class="pool-enabled" ${item.enabled ? 'checked' : ''} ${locked ? 'disabled' : ''} title="启用 / 禁用">
+            <button class="pool-probe-one" ${locked ? 'disabled' : ''} title="单独测速（已降级的模型测速成功即可恢复）">⚡</button>
+            <button class="pool-remove" ${locked ? 'disabled' : ''} title="从候选池移除">✕</button>
+        </div>`;
+    }).join('');
+
+    syncPoolFooter(type);
+}
+
+function renderStatus(item) {
+    // 降级优先展示：它已经不在路由里了，比"上次测速结果"更重要
+    if (item.demoted) {
+        return '<span class="pool-badge demoted" title="出错后已停止路由，点 ⚡ 测速成功即可恢复">已降级</span>';
+    }
+
+    if (!item.lastProbeAt) return '<span class="pool-badge muted">未测速</span>';
+
+    const map = {
+        ok: ['ok', '正常'],
+        throttled: ['warn', '限流'],
+        timeout: ['err', '超时'],
+        error: ['err', '失败'],
+        misconfigured: ['err', '配置错误'],
+        orphaned: ['muted', '提供商已删除']
+    };
+
+    const [cls, label] = map[item.status] || ['muted', item.status || '未知'];
+    const title = item.lastError ? ` title="${fEsc(item.lastError)}"` : '';
+    return `<span class="pool-badge ${cls}"${title}>${label}</span>`;
+}
+
+function candidateRows(type) {
+    return Array.from(document.querySelectorAll(`#candList-${type} .shuttle-row`));
+}
+
+function poolRows(type) {
+    return Array.from(document.querySelectorAll(`#poolList-${type} .pool-row`));
+}
+
+function syncCandidateFooter(type) {
+    const btn = document.getElementById(`candAdd-${type}`);
+    const all = document.getElementById(`candAll-${type}`);
+    const inv = document.getElementById(`candInv-${type}`);
+    const rows = candidateRows(type);
+    const count = fastState.selected[type].size;
+    const locked = isTypeLocked(type);
+    const allSelected = rows.length > 0 && rows.every(row => fastState.selected[type].has(row.dataset.key));
+    const disabled = rows.length === 0 || locked;
+
+    if (btn) {
+        btn.disabled = count === 0 || locked;
+        btn.textContent = count > 0 ? `添加 ${count} 个 →` : '添加 →';
+    }
+
+    if (all) {
+        all.disabled = disabled;
+        all.classList.toggle('is-active', allSelected);
+        all.textContent = allSelected ? '取消全选' : '全选';
+    }
+
+    if (inv) inv.disabled = disabled;
+}
+
+function syncPoolFooter(type) {
+    const btn = document.getElementById(`poolRemove-${type}`);
+    const all = document.getElementById(`poolAll-${type}`);
+    const inv = document.getElementById(`poolInv-${type}`);
+    const rows = poolRows(type);
+    const count = fastState.poolSelected[type].size;
+    const locked = isTypeLocked(type);
+    const allSelected = rows.length > 0 && rows.every(row => fastState.poolSelected[type].has(row.dataset.key));
+    const disabled = rows.length === 0 || locked;
+
+    if (btn) {
+        btn.disabled = count === 0 || locked;
+        btn.textContent = count > 0 ? `← 移除 ${count} 个` : '← 移除';
+    }
+
+    if (all) {
+        all.disabled = disabled;
+        all.classList.toggle('is-active', allSelected);
+        all.textContent = allSelected ? '取消全选' : '全选';
+    }
+
+    if (inv) inv.disabled = disabled;
+}
+
+// ===== 交互 =====
+
+function toggleCandidate(type, key, checked) {
+    if (checked) fastState.selected[type].add(key);
+    else fastState.selected[type].delete(key);
+
+    const row = document.querySelector(`#candList-${type} .shuttle-row[data-key="${cssEsc(key)}"]`);
+    if (row) row.classList.toggle('selected', checked);
+
+    syncCandidateFooter(type);
+}
+
+/// 左列全选 / 取消全选（只作用于当前搜索结果）
+function toggleAllCandidates(type) {
+    if (isTypeLocked(type)) return;
+
+    const rows = candidateRows(type);
+    const allSelected = rows.length > 0 && rows.every(row => fastState.selected[type].has(row.dataset.key));
+    const next = !allSelected;
+
+    rows.forEach(row => {
+        const key = row.dataset.key;
+        if (next) fastState.selected[type].add(key);
+        else fastState.selected[type].delete(key);
+
+        row.classList.toggle('selected', next);
+        const box = row.querySelector('input[type="checkbox"]');
+        if (box) box.checked = next;
+    });
+
+    syncCandidateFooter(type);
+}
+
+/// 左列反选（只作用于当前搜索结果）
+function invertCandidates(type) {
+    if (isTypeLocked(type)) return;
+
+    candidateRows(type).forEach(row => {
+        const key = row.dataset.key;
+        const box = row.querySelector('input[type="checkbox"]');
+        const next = !(box ? box.checked : fastState.selected[type].has(key));
+
+        if (next) fastState.selected[type].add(key);
+        else fastState.selected[type].delete(key);
+
+        row.classList.toggle('selected', next);
+        if (box) box.checked = next;
+    });
+
+    syncCandidateFooter(type);
+}
+
+/// 右列全选 / 取消全选（只作用于当前搜索结果）
+function toggleAllPool(type) {
+    if (isTypeLocked(type)) return;
+
+    const rows = poolRows(type);
+    const allSelected = rows.length > 0 && rows.every(row => fastState.poolSelected[type].has(row.dataset.key));
+    const next = !allSelected;
+
+    rows.forEach(row => {
+        const key = row.dataset.key;
+        if (next) fastState.poolSelected[type].add(key);
+        else fastState.poolSelected[type].delete(key);
+
+        const box = row.querySelector('.pool-select');
+        if (box) box.checked = next;
+    });
+
+    syncPoolFooter(type);
+}
+
+/// 右列反选（只作用于当前搜索结果）
+function invertPool(type) {
+    if (isTypeLocked(type)) return;
+
+    poolRows(type).forEach(row => {
+        const key = row.dataset.key;
+        const box = row.querySelector('.pool-select');
+        const next = !(box ? box.checked : fastState.poolSelected[type].has(key));
+
+        if (next) fastState.poolSelected[type].add(key);
+        else fastState.poolSelected[type].delete(key);
+
+        if (box) box.checked = next;
+    });
+
+    syncPoolFooter(type);
+}
+
+function togglePoolSelection(type, key, checked) {
+    if (checked) fastState.poolSelected[type].add(key);
+    else fastState.poolSelected[type].delete(key);
+    syncPoolFooter(type);
+}
+
+function addSelected(type) {
+    const keys = Array.from(fastState.selected[type]);
+    addItems(type, keys);
+}
+
+function removeSelected(type) {
+    const keys = Array.from(fastState.poolSelected[type]);
+    removeItems(type, keys);
+}
+
+async function addItems(type, keys) {
+    if (isTypeLocked(type)) {
+        showToast('测速进行中，暂不支持修改候选池', 'error');
+        return;
+    }
+    if (!keys || keys.length === 0) return;
+
+    try {
+        const res = await fetch(`${API_BASE}/pool/items`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ items: keys.map(decKey) })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data?.error?.message || '添加失败');
+
+        keys.forEach(key => fastState.selected[type].delete(key));
+
+        if (data.skipped && data.skipped.length > 0) {
+            showToast(`已添加 ${data.affected} 个，跳过 ${data.skipped.length} 个（${data.skipped[0]}）`, 'error');
+        } else {
+            showToast(`已添加 ${data.affected} 个模型`);
+        }
+
+        await refreshPool();
+        renderAll();
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+async function removeItems(type, keys) {
+    if (isTypeLocked(type)) {
+        showToast('测速进行中，暂不支持修改候选池', 'error');
+        return;
+    }
+    if (!keys || keys.length === 0) return;
+
+    const items = keys.map(decKey);
+    const hasResult = items.some(i => {
+        const row = poolItemsOf(type).find(x => x.providerId === i.providerId && x.model === i.model);
+        return row && row.lastProbeAt;
+    });
+
+    if (hasResult && !confirm('移除后将一并删除这些模型的测速结果，确定继续？')) return;
+
+    try {
+        const res = await fetch(`${API_BASE}/pool/items/remove`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ items })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data?.error?.message || '移除失败');
+
+        keys.forEach(key => fastState.poolSelected[type].delete(key));
+        showToast(`已移除 ${data.affected} 个模型`);
+
+        await refreshPool();
+        renderAll();
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+async function setEnabled(type, key, enabled) {
+    const item = decKey(key);
+    try {
+        const res = await fetch(`${API_BASE}/pool/items/enabled`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ providerId: item.providerId, model: item.model, enabled })
+        });
+        if (!res.ok) {
+            const data = await res.json().catch(() => null);
+            throw new Error(data?.error?.message || '操作失败');
+        }
+
+        await refreshPool();
+        renderAll();
+    } catch (e) {
+        showToast(e.message, 'error');
+        await refreshPool();
+        renderAll();
+    }
+}
+
+async function changeSort(type, sortBy) {
+    try {
+        const res = await fetch(`${API_BASE}/pool/settings`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ type, sortBy })
+        });
+        if (!res.ok) throw new Error('保存排序方式失败');
+
+        await refreshPool();
+        renderAll();
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+async function startProbe(type) {
+    try {
+        const res = await fetch(`${API_BASE}/pool/probe`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ type: type || null })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data?.error?.message || '无法开始测速');
+
+        fastState.cancelling = false;
+        showToast(`开始测速，共 ${data.total} 个模型`);
+        await refreshPool();
+        renderAll();
+        startPolling();
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+async function cancelProbe() {
+    try {
+        fastState.cancelling = true;
+        const res = await fetch(`${API_BASE}/pool/probe/cancel`, { method: 'POST' });
+        const data = await res.json();
+
+        if (!data.cancelled) {
+            fastState.cancelling = false;
+            showToast(data.message || '当前没有正在进行的测速');
+        } else {
+            showToast('正在取消测速…');
+        }
+
+        await refreshPool();
+        renderAll();
+    } catch (e) {
+        fastState.cancelling = false;
+        showToast(e.message, 'error');
+    }
+}
+
+/// 单条测速：也是把"已降级"模型复位到正常排名的唯一入口
+async function probeOne(key) {
+    const item = decKey(key);
+
+    try {
+        const res = await fetch(`${API_BASE}/pool/probe`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ items: [item] })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data?.error?.message || '无法开始测速');
+
+        showToast(`开始测速：${item.model}`);
+        await refreshPool();
+        renderAll();
+        startPolling();
+    } catch (e) {
+        showToast(e.message, 'error');
+    }
+}
+
+// ===== 轮询 =====
+
+function startPolling() {
+    if (fastState.pollTimer) return;
+
+    fastState.pollTimer = setInterval(async () => {
+        await refreshPool();
+        renderAll();
+
+        if (fastState.pool?.probe?.running) return;
+
+        stopPolling();
+
+        const cancelled = fastState.cancelling;
+        fastState.cancelling = false;
+
+        // 测速结束后刷新左右两列（可能已有新结果 / 新候选）
+        await Promise.all([refreshCandidates('openai'), refreshCandidates('anthropic')]);
+        renderAll();
+
+        showToast(cancelled ? '已取消测速，未测到的模型保留上次结果' : '测速完成');
+    }, 1000);
+}
+
+function stopPolling() {
+    if (fastState.pollTimer) {
+        clearInterval(fastState.pollTimer);
+        fastState.pollTimer = null;
+    }
+}
+
+// 供属性选择器使用的转义
+function cssEsc(value) {
+    return String(value ?? '').replace(/(["\\])/g, '\\$1');
+}

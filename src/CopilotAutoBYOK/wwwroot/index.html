@@ -36,6 +36,12 @@
                     </svg>
                     <span>提供商管理</span>
                 </button>
+                <button class="nav-item" data-tab="fastmodel">
+                    <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                    </svg>
+                    <span>快速模型</span>
+                </button>
                 <!-- 创建 访问密钥，会把自己锁外面，暂时停用
                 <button class="nav-item" data-tab="apikeys">
                     <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -468,6 +474,154 @@
                 </div>
             </section>
 
+            <!-- 快速模型 Tab -->
+            <section id="fastmodel" class="tab-content">
+                <div class="page-header">
+                    <div>
+                        <h2>快速模型</h2>
+                        <p class="page-desc">
+                            把模型加入候选池并测速，请求 <code>fast-copilot</code> 时按排名路由；
+                            遇到 429 / 5xx 会自动切换到下一个候选。池中没有可用模型时直接返回 503，不会回退 auto-copilot。
+                        </p>
+                    </div>
+                    <button id="fastRefreshBtn" class="btn btn-secondary" onclick="refreshFastModel()">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:16px;height:16px">
+                            <polyline points="23 4 23 10 17 10" />
+                            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+                        </svg>
+                        刷新
+                    </button>
+                </div>
+
+                <!-- 测速进度弹窗：唯一的取消入口 -->
+                <div id="probeModal" class="dialog-overlay" style="display:none;">
+                    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="probeTitle">
+                        <div class="dialog-header">
+                            <h3 id="probeTitle">测速中…</h3>
+                        </div>
+                        <div class="dialog-body">
+                            <div class="probe-target" id="probeTarget">全部协议</div>
+                            <div class="probe-track">
+                                <div class="probe-fill" id="probeFill"></div>
+                            </div>
+                            <div class="probe-stats">
+                                <span id="probeCounter">0 / 0</span>
+                                <span id="probePercent">0%</span>
+                            </div>
+                        </div>
+                        <div class="dialog-footer">
+                            <button id="probeCancelBtn" class="btn btn-secondary" onclick="cancelProbe()">取消测速</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- OpenAI 协议 -->
+                <div class="pool-panel" id="poolPanel-openai" data-type="openai">
+                    <div class="pool-panel-header">
+                        <h3>
+                            <span class="pool-type-dot openai"></span>
+                            OpenAI 协议
+                        </h3>
+                        <div class="pool-panel-side">
+                            <span class="pool-current" id="poolCurrent-openai">当前映射：—</span>
+                            <select id="poolSort-openai" class="pool-sort" onchange="changeSort('openai', this.value)">
+                                <option value="ttft">按 TTFT 排序</option>
+                                <option value="tps">按 TPS 排序</option>
+                            </select>
+                            <button class="btn btn-secondary" 
+                                    id="poolProbe-openai"
+                                    onclick="startProbe('openai')">
+                                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                                </svg>
+                                <span class="probe-btn-label">测速</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="shuttle">
+                        <div class="shuttle-col">
+                            <div class="shuttle-col-head">
+                                <span>可添加的模型 <em id="candCount-openai">0</em></span>
+                                <input type="search" id="candSearch-openai" class="shuttle-search" placeholder="搜索…" oninput="renderCandidates('openai')">
+                            </div>
+                            <div class="shuttle-list" id="candList-openai" title="双击行可快速添加"></div>
+                            <div class="shuttle-col-foot">
+                                <button type="button" class="btn btn-ghost btn-sm" id="candAll-openai" onclick="toggleAllCandidates('openai')">全选</button>
+                                <button type="button" class="btn btn-ghost btn-sm" id="candInv-openai" onclick="invertCandidates('openai')">反选</button>
+                                <button class="btn btn-primary" id="candAdd-openai" onclick="addSelected('openai')">添加 →</button>
+                            </div>
+                        </div>
+
+                        <div class="shuttle-col shuttle-col-pool">
+                            <div class="shuttle-col-head">
+                                <span>候选池 <em id="poolCount-openai">0</em></span>
+                                <input type="search" id="poolSearch-openai" class="shuttle-search" placeholder="搜索…" oninput="renderPool('openai')">
+                            </div>
+                            <div class="shuttle-list pool-list" id="poolList-openai" title="双击行可快速移除"></div>
+                            <div class="shuttle-col-foot">
+                                <button type="button" class="btn btn-ghost btn-sm" id="poolAll-openai" onclick="toggleAllPool('openai')">全选</button>
+                                <button type="button" class="btn btn-ghost btn-sm" id="poolInv-openai" onclick="invertPool('openai')">反选</button>
+                                <button class="btn btn-primary" id="poolRemove-openai" onclick="removeSelected('openai')">← 移除</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Anthropic 协议 -->
+                <div class="pool-panel" id="poolPanel-anthropic" data-type="anthropic">
+                    <div class="pool-panel-header">
+                        <h3>
+                            <span class="pool-type-dot anthropic"></span>
+                            Anthropic 协议
+                        </h3>
+                        <div class="pool-panel-side">
+                            <span class="pool-current" id="poolCurrent-anthropic">当前映射：—</span>
+                            <select id="poolSort-anthropic" class="pool-sort" onchange="changeSort('anthropic', this.value)">
+                                <option value="ttft">按 TTFT 排序</option>
+                                <option value="tps">按 TPS 排序</option>
+                            </select>
+                            <button class="btn btn-secondary"
+                                    id="poolProbe-anthropic"
+                                    onclick="startProbe('anthropic')">
+                                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                                </svg>
+                                <span class="probe-btn-label">测速</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="shuttle">
+                        <div class="shuttle-col">
+                            <div class="shuttle-col-head">
+                                <span>可添加的模型 <em id="candCount-anthropic">0</em></span>
+                                <input type="search" id="candSearch-anthropic" class="shuttle-search" placeholder="搜索…" oninput="renderCandidates('anthropic')">
+                            </div>
+                            <div class="shuttle-list" id="candList-anthropic" title="双击行可快速添加"></div>
+                            <div class="shuttle-col-foot">
+                                <button type="button" class="btn btn-ghost btn-sm" id="candAll-anthropic" onclick="toggleAllCandidates('anthropic')">全选</button>
+                                <button type="button" class="btn btn-ghost btn-sm" id="candInv-anthropic" onclick="invertCandidates('anthropic')">反选</button>
+                                <button class="btn btn-primary" id="candAdd-anthropic" onclick="addSelected('anthropic')">添加 →</button>
+                            </div>
+                        </div>
+
+                        <div class="shuttle-col shuttle-col-pool">
+                            <div class="shuttle-col-head">
+                                <span>候选池 <em id="poolCount-anthropic">0</em></span>
+                                <input type="search" id="poolSearch-anthropic" class="shuttle-search" placeholder="搜索…" oninput="renderPool('anthropic')">
+                            </div>
+                            <div class="shuttle-list pool-list" id="poolList-anthropic" title="双击行可快速移除"></div>
+                            <div class="shuttle-col-foot">
+                                <button type="button" class="btn btn-ghost btn-sm" id="poolAll-anthropic" onclick="toggleAllPool('anthropic')">全选</button>
+                                <button type="button" class="btn btn-ghost btn-sm" id="poolInv-anthropic" onclick="invertPool('anthropic')">反选</button>
+                                <button class="btn btn-primary" id="poolRemove-anthropic" onclick="removeSelected('anthropic')">← 移除</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
             <!-- 访问密钥 Tab ，暂时停用
             <section id="apikeys" class="tab-content">
                 <div class="page-header">
@@ -719,6 +873,7 @@
     <script src="js/config.js"></script>
     <script src="js/autocopilot.js"></script>
     <script src="js/metrics.js"></script>
+    <script src="js/fastmodel.js"></script>
     <script>
         // 左下角版本号取自 csproj 的 <Version>，避免硬编码
         fetch('/api/version')

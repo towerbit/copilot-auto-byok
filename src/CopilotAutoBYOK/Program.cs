@@ -30,6 +30,16 @@ builder.Services.AddHttpClient("ProxyClient")
                                  DecompressionMethods.Deflate |
                                  DecompressionMethods.Brotli
     });
+// 测速专用客户端：与代理共用解压设置，但超时完全由 CancellationToken 控制，
+// 且不经过 ProxyService / IMetricsService，保证探测流量不进指标库。
+builder.Services.AddHttpClient(ModelProbeService.ProbeClientName)
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+    {
+        AutomaticDecompression = DecompressionMethods.GZip |
+                                 DecompressionMethods.Deflate |
+                                 DecompressionMethods.Brotli
+    })
+    .ConfigureHttpClient(client => client.Timeout = Timeout.InfiniteTimeSpan);
 builder.Services.AddCors(options =>
 {
     options.AddDefaultPolicy(policy =>
@@ -62,6 +72,13 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<MetricsService>())
 builder.Services.AddSingleton<LogCleanupService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<LogCleanupService>());
 builder.Services.AddScoped<IProxyService, ProxyService>();
+builder.Services.AddSingleton<IPoolService, PoolService>();
+builder.Services.AddSingleton<IModelRanker, ModelRanker>();
+builder.Services.AddSingleton<IModelResolver, ModelResolver>();
+// 同一个实例既作为 IModelProbeService 使用，也作为后台"冷却到期恢复探测"的 HostedService。
+builder.Services.AddSingleton<ModelProbeService>();
+builder.Services.AddSingleton<IModelProbeService>(sp => sp.GetRequiredService<ModelProbeService>());
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ModelProbeService>());
 // 以下代码通过 appsettings.json 配置 "Urls"："http://*:15959" 实现
 // // 监听0.0.0.0
 // builder.WebHost.ConfigureKestrel(options =>
@@ -87,6 +104,10 @@ if (File.Exists(configPath))
     MigrateJsonToSqlite(configPath, configService);
     File.Move(configPath, configPath + ".backup", overwrite: true);
 }
+
+// 老库升级：EnsureCreated 只在数据库不存在时建表，新增的候选池表必须靠原生 DDL 补齐。
+// 解析 IPoolService 会顺带触发 ConfigService 的 EnsureCreated，顺序有保证。
+app.Services.GetRequiredService<IPoolService>().EnsureSchema();
 
 // Configure HTTP pipeline
 app.UseMiddleware<copilot_auto_byok.Middleware.GlobalExceptionMiddleware>();
