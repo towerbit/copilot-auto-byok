@@ -78,7 +78,7 @@ public class OpenAIController : ControllerBase
                 }
             }
 
-            var response = await _proxyService.ForwardAsync(requestMessage, Request.Path + Request.QueryString, bodyText, "openai", model, isStreaming);
+            var response = await _proxyService.ForwardAsync(requestMessage, Request.Path + Request.QueryString, bodyText, "openai", model, isStreaming, HttpContext.RequestAborted);
 
             Response.StatusCode = (int)response.StatusCode;
             Response.ContentType = response.Content.Headers.ContentType?.ToString() ?? "application/json";
@@ -95,22 +95,22 @@ public class OpenAIController : ControllerBase
 
             if (!isStreaming)
             {
-                var responseContent = await response.Content.ReadAsStringAsync();
-                await Response.WriteAsync(responseContent);
-                await Response.Body.FlushAsync();
+                var responseContent = await response.Content.ReadAsStringAsync(HttpContext.RequestAborted);
+                await Response.WriteAsync(responseContent, HttpContext.RequestAborted);
+                await Response.Body.FlushAsync(HttpContext.RequestAborted);
                 return;
             }
 
             Response.Headers.Remove("Content-Length");
-            var stream = await response.Content.ReadAsStreamAsync();
+            var stream = await response.Content.ReadAsStreamAsync(HttpContext.RequestAborted);
             try
             {
                 var buffer = new byte[8192];
                 int read;
-                while ((read = await stream.ReadAsync(buffer, 0, buffer.Length)) > 0)
+                while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), HttpContext.RequestAborted)) > 0)
                 {
-                    await Response.Body.WriteAsync(buffer, 0, read);
-                    await Response.Body.FlushAsync();
+                    await Response.Body.WriteAsync(buffer.AsMemory(0, read), HttpContext.RequestAborted);
+                    await Response.Body.FlushAsync(HttpContext.RequestAborted);
                 }
             }
             finally
@@ -127,6 +127,16 @@ public class OpenAIController : ControllerBase
         {
             _logger.LogWarning("fast-copilot unavailable: {Message}", ex.Message);
             await WriteModelUnavailableAsync(ex);
+        }
+        catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
+        {
+            // 客户端已断开，不需要也无法再写响应
+            _logger.LogDebug("Client canceled OpenAI responses request");
+        }
+        catch (IOException) when (HttpContext.RequestAborted.IsCancellationRequested)
+        {
+            // 连接被重置时 Kestrel 可能抛 IOException / ConnectionAbortedException
+            _logger.LogDebug("Client connection closed during OpenAI responses streaming");
         }
         catch (Exception ex)
         {
@@ -194,7 +204,7 @@ public class OpenAIController : ControllerBase
                 }
             }
 
-            var response = await _proxyService.ForwardAsync(requestMessage, Request.Path + Request.QueryString, bodyText, "openai", model, isStreaming);
+            var response = await _proxyService.ForwardAsync(requestMessage, Request.Path + Request.QueryString, bodyText, "openai", model, isStreaming, HttpContext.RequestAborted);
 
             // Stream response back
             Response.StatusCode = (int)response.StatusCode;
@@ -214,23 +224,23 @@ public class OpenAIController : ControllerBase
             // For non-streaming, read full content and write it
             if (!isStreaming)
             {
-                var responseContent = await response.Content.ReadAsStringAsync();
-                await Response.WriteAsync(responseContent);
-                await Response.Body.FlushAsync();
+                var responseContent = await response.Content.ReadAsStringAsync(HttpContext.RequestAborted);
+                await Response.WriteAsync(responseContent, HttpContext.RequestAborted);
+                await Response.Body.FlushAsync(HttpContext.RequestAborted);
                 return;
             }
 
             // For streaming (SSE), copy the stream directly without buffering
             Response.Headers.Remove("Content-Length");
-            var stream = await response.Content.ReadAsStreamAsync();
+            var stream = await response.Content.ReadAsStreamAsync(HttpContext.RequestAborted);
             try
             {
                 var buffer = new byte[8192];
                 int read;
-                while ((read = await stream.ReadAsync(buffer, 0, buffer.Length)) > 0)
+                while ((read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), HttpContext.RequestAborted)) > 0)
                 {
-                    await Response.Body.WriteAsync(buffer, 0, read);
-                    await Response.Body.FlushAsync();
+                    await Response.Body.WriteAsync(buffer.AsMemory(0, read), HttpContext.RequestAborted);
+                    await Response.Body.FlushAsync(HttpContext.RequestAborted);
                 }
             }
             finally
@@ -247,6 +257,16 @@ public class OpenAIController : ControllerBase
         {
             _logger.LogWarning("fast-copilot unavailable: {Message}", ex.Message);
             await WriteModelUnavailableAsync(ex);
+        }
+        catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
+        {
+            // 客户端已断开，不需要也无法再写响应
+            _logger.LogDebug("Client canceled OpenAI proxy request");
+        }
+        catch (IOException) when (HttpContext.RequestAborted.IsCancellationRequested)
+        {
+            // 连接被重置时 Kestrel 可能抛 IOException / ConnectionAbortedException
+            _logger.LogDebug("Client connection closed during OpenAI proxy streaming");
         }
         catch (Exception ex)
         {

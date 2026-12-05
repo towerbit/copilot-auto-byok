@@ -24,7 +24,7 @@ namespace copilot_auto_byok.Services;
 
 public interface IProxyService
 {
-    Task<HttpResponseMessage> ForwardAsync(HttpRequestMessage request, string pathAndQuery, string bodyText, string protocol, string requestedModel, bool isStreaming);
+    Task<HttpResponseMessage> ForwardAsync(HttpRequestMessage request, string pathAndQuery, string bodyText, string protocol, string requestedModel, bool isStreaming, CancellationToken cancellationToken = default);
 }
 
 public class ProxyService : IProxyService
@@ -56,6 +56,19 @@ public class ProxyService : IProxyService
         //["claude-3-haiku-20240307"] = (0.25, 1.25),
     };
 
+    /// <summary>
+    /// 429 同模型退避重试的等待阶梯：4s → 8s → 12s → 16s。
+    /// 上游限流窗口（如百度模型）通常几十秒内会放行，连续重试往往比立刻切换模型效果更好；
+    /// 4 次仍失败才冷却并切换到下一个候选。
+    /// </summary>
+    private static readonly TimeSpan[] RateLimitBackoff =
+    {
+        TimeSpan.FromSeconds(4),
+        TimeSpan.FromSeconds(8),
+        TimeSpan.FromSeconds(12),
+        TimeSpan.FromSeconds(16)
+    };
+
     public ProxyService(
         IConfigService configService,
         IMetricsService metricsService,
@@ -72,7 +85,7 @@ public class ProxyService : IProxyService
         _logger = logger;
     }
 
-    public async Task<HttpResponseMessage> ForwardAsync(HttpRequestMessage request, string pathAndQuery, string bodyText, string protocol, string requestedModel, bool isStreaming)
+    public async Task<HttpResponseMessage> ForwardAsync(HttpRequestMessage request, string pathAndQuery, string bodyText, string protocol, string requestedModel, bool isStreaming, CancellationToken cancellationToken = default)
     {
         var config = _configService.GetConfiguration();
         var metrics = new RequestMetrics
@@ -114,29 +127,70 @@ public class ProxyService : IProxyService
                     continue;
                 }
 
-                // 每次尝试都必须重建 HttpRequestMessage（不可复用）
-                var forwardRequest = await BuildForwardRequestAsync(request, pathAndQuery, bodyText, candidateProvider, target.Model, candidateProvider.Type);
-                var client = _httpClientFactory.CreateClient("ProxyClient");
+                HttpResponseMessage? candidate = null;
+                var unreachable = false;
 
-                HttpResponseMessage candidate;
-                try
+                // 429 时先在同一模型内做退避重试：上游限流窗口往往几十秒内就会放行，
+                // 期间换模型反而容易拿到更差的结果。4 次仍失败才冷却并切换下一个候选。
+                for (var attempt = 0; attempt <= RateLimitBackoff.Length; attempt++)
                 {
-                    candidate = await client.SendAsync(forwardRequest, HttpCompletionOption.ResponseHeadersRead);
-                }
-                catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
-                {
-                    // DNS 解析失败 / 连接被拒 / TLS 握手失败 / 请求超时：都说明这个候选现在不可用，
-                    // 和 429/5xx 一样冷却并换下一个。
-                    failedAttempts.Add($"{candidateProvider.Name},{target.Model}:{ex.GetType().Name}");
-                    _ranker.ReportFailure(candidateProvider.Id, target.Model, ModelFailureKind.Transient);
-                    _logger.LogWarning(ex, "Candidate unreachable ({Provider},{Model}), trying next",
-                        candidateProvider.Name, target.Model);
+                    // 每次尝试都必须重建 HttpRequestMessage（不可复用）
+                    var forwardRequest = await BuildForwardRequestAsync(request, pathAndQuery, bodyText, candidateProvider, target.Model, candidateProvider.Type);
+                    var client = _httpClientFactory.CreateClient("ProxyClient");
 
-                    if (!isLast)
+                    try
+                    {
+                        candidate = await client.SendAsync(forwardRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        // 客户端取消：这不是模型的失败，不记冷却、不切换候选，直接中止本次请求。
+                        // 本次请求内的退避进度是局部变量，随请求一起丢弃，不会污染后续请求。
+                        _logger.LogInformation(
+                            "Client canceled while trying {Provider},{Model} (attempt {Attempt}), abort without penalty",
+                            candidateProvider.Name, target.Model, attempt + 1);
+                        throw;
+                    }
+                    catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException)
+                    {
+                        // DNS 解析失败 / 连接被拒 / TLS 握手失败 / 请求超时：都说明这个候选现在不可用，
+                        // 和 5xx 一样冷却并换下一个。
+                        failedAttempts.Add($"{candidateProvider.Name},{target.Model}:{ex.GetType().Name}");
+                        _ranker.ReportFailure(candidateProvider.Id, target.Model, ModelFailureKind.Transient);
+                        _logger.LogWarning(ex, "Candidate unreachable ({Provider},{Model}), trying next",
+                            candidateProvider.Name, target.Model);
+
+                        if (!isLast)
+                        {
+                            unreachable = true;
+                            break;
+                        }
+
+                        throw;
+                    }
+
+                    // 仅 fast-copilot（池内候选）对 429 做同模型退避重试；
+                    // 5xx / 其它 4xx 以及非池请求仍保持原来的快速切换/直接返回逻辑。
+                    if (resolution.IsFastCopilot &&
+                        candidate.StatusCode == System.Net.HttpStatusCode.TooManyRequests &&
+                        attempt < RateLimitBackoff.Length)
+                    {
+                        var delay = RateLimitBackoff[attempt];
+                        _logger.LogWarning(
+                            "Rate limited ({Provider},{Model}), retry {Attempt}/{Total} in {Delay}s",
+                            candidateProvider.Name, target.Model, attempt + 1, RateLimitBackoff.Length, delay.TotalSeconds);
+
+                        candidate.Dispose();
+                        candidate = null;
+                        await Task.Delay(delay, cancellationToken);
                         continue;
+                    }
 
-                    throw;
+                    break;
                 }
+
+                if (unreachable || candidate == null)
+                    continue;
 
                 // 429/5xx（临时失败）与 401/403/404（key 失效 / 模型不存在）都算"这个候选现在不能用"：
                 // 一律记冷却，有后备就换下一个。最后一个候选也要记，
@@ -160,7 +214,7 @@ public class ProxyService : IProxyService
                 // 流式：预读首个 SSE 事件，识别“200 + 流内报错”
                 if (!isLast && isStreaming && candidate.IsSuccessStatusCode)
                 {
-                    var peek = await PeekFirstSseEventAsync(candidate);
+                    var peek = await PeekFirstSseEventAsync(candidate, cancellationToken);
                     if (peek.IsError)
                     {
                         failedAttempts.Add($"{candidateProvider.Name},{target.Model}:stream-error");
@@ -212,7 +266,7 @@ public class ProxyService : IProxyService
                 // For streaming, wrap the response stream with MetricsCollectingStream
                 // so we can collect usage data while still allowing the caller to read the stream.
                 // fast-copilot 预读过的字节必须回填，否则会丢首个事件。
-                var originalStream = peekedStream ?? await response.Content.ReadAsStreamAsync();
+                var originalStream = peekedStream ?? await response.Content.ReadAsStreamAsync(cancellationToken);
                 if (peekedPrefix is { Length: > 0 })
                     originalStream = new PrefixedStream(peekedPrefix, originalStream);
 #if ENABLE_DIAGNOSE_STREAM
@@ -252,7 +306,7 @@ public class ProxyService : IProxyService
             }
             else
             {
-                var responseContent = await response.Content.ReadAsStringAsync();
+                var responseContent = await response.Content.ReadAsStringAsync(cancellationToken);
                 if (targetProviderType == "openai")
                     ParseOpenAIUsage(responseContent, metrics);
                 else
@@ -267,6 +321,16 @@ public class ProxyService : IProxyService
                 : 0;
 
             return response;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // 客户端主动断开：按 499（client closed request）记录，不当作上游故障
+            metrics.Error = "client canceled";
+            metrics.IsSuccess = false;
+            metrics.StatusCode = 499;
+            metrics.TotalDurationMs = stopwatch.ElapsedMilliseconds;
+            metrics.EstimatedCost = CalculateCost(metrics);
+            throw;
         }
         catch (ModelUnavailableException ex)
         {
@@ -611,13 +675,14 @@ public class ProxyService : IProxyService
     /// 超时/异常都按“该候选不可用”处理：此时流状态已不可信，只能换下一个。
     /// </summary>
     private async Task<(byte[] Prefix, Stream? Stream, bool IsError, string? Error)> PeekFirstSseEventAsync(
-        HttpResponseMessage response)
+        HttpResponseMessage response, CancellationToken cancellationToken)
     {
         var prefix = new List<byte>(1024);
         try
         {
-            var stream = await response.Content.ReadAsStreamAsync();
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(20));
             var buffer = new byte[4096];
 
             while (prefix.Count < 64 * 1024)
@@ -635,6 +700,11 @@ public class ProxyService : IProxyService
                 return (prefix.ToArray(), null, true, error);
 
             return (prefix.ToArray(), stream, false, null);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // 客户端取消，不是候选超时，交给上层按取消处理
+            throw;
         }
         catch (OperationCanceledException)
         {
