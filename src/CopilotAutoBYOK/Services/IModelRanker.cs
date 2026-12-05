@@ -6,6 +6,7 @@ public class RankedModel
     public string ProviderId { get; set; } = "";
     public string Model { get; set; } = "";
     public string ProviderType { get; set; } = "openai";
+    public int ManualOrder { get; set; }
     public int? TtftMs { get; set; }
     public double? Tps { get; set; }
     public string? Status { get; set; }

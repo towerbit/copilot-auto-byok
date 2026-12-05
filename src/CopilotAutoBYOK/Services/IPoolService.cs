@@ -19,6 +19,9 @@ public interface IPoolService
     PoolMutationResult RemoveItems(IEnumerable<PoolItemRef> items);
     bool SetEnabled(string providerId, string model, bool enabled);
 
+    /// <summary>按给定顺序重排某协议下的候选池（只影响该 type）。</summary>
+    bool ReorderItems(string providerType, IEnumerable<PoolItemRef> ordered);
+
     /// <summary>排序模式等全局设置的读写。</summary>
     string GetSetting(string key, string fallback);
     void SetSetting(string key, string value);

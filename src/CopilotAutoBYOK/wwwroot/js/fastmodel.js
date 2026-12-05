@@ -91,10 +91,12 @@ function bindFastModelEvents() {
             const row = e.target.closest('.pool-row');
             if (!row) return;
 
-            if (e.target.classList.contains('pool-remove')) {
+            if (e.target.classList.contains('pool-move-up')) {
+                movePoolItem(type, row.dataset.key, -1);
+            } else if (e.target.classList.contains('pool-move-down')) {
+                movePoolItem(type, row.dataset.key, 1);
+            } else if (e.target.classList.contains('pool-remove')) {
                 removeItems(type, [row.dataset.key]);
-            } else if (e.target.classList.contains('pool-probe-one')) {
-                probeOne(row.dataset.key);
             }
         });
 
@@ -203,12 +205,7 @@ function renderProbeModal() {
 
     FAST_TYPES.forEach(type => {
         const locked = isTypeLocked(type);
-        const probeBtn = document.getElementById(`poolProbe-${type}`);
-        if (probeBtn) {
-            probeBtn.disabled = running;
-            const label = probeBtn.querySelector('.probe-btn-label');
-            if (label) label.textContent = locked ? '测速中…' : '测速';
-        }
+        syncPoolProbeButton(type);
 
         const panel = document.getElementById(`poolPanel-${type}`);
         if (panel) panel.classList.toggle('locked', locked);
@@ -347,8 +344,23 @@ function renderPool(type) {
     }
 
     const sortBy = fastState.pool?.settings?.[type]?.sortBy || 'ttft';
-    const enabled = list.filter(i => i.enabled).sort((a, b) => comparePoolMetric(a, b, sortBy));
-    const disabled = list.filter(i => !i.enabled).sort((a, b) => comparePoolMetric(a, b, sortBy));
+    const sortFn = sortBy === 'manual'
+        ? (a, b) => {
+            const cmp = Number(a.manualOrder || 0) - Number(b.manualOrder || 0);
+            return cmp !== 0 ? cmp : new Date(a.addedAt) - new Date(b.addedAt);
+        }
+        : (a, b) => comparePoolMetric(a, b, sortBy);
+
+    // 用完整分组计算首尾，避免搜索过滤让箭头的可用状态失真
+    const allEnabled = poolItemsOf(type).filter(i => i.enabled).sort(sortFn);
+    const allDisabled = poolItemsOf(type).filter(i => !i.enabled).sort(sortFn);
+    const groupKeys = {
+        enabled: allEnabled.map(i => encKey(i.providerId, i.model)),
+        disabled: allDisabled.map(i => encKey(i.providerId, i.model))
+    };
+
+    const enabled = list.filter(i => i.enabled).sort(sortFn);
+    const disabled = list.filter(i => !i.enabled).sort(sortFn);
 
     const locked = isTypeLocked(type);
     const rowHtml = item => {
@@ -357,6 +369,10 @@ function renderPool(type) {
         const ttft = item.ttftMs ? `${item.ttftMs}ms` : '—';
         const tps = item.tps ? Number(item.tps).toFixed(1) : '—';
         const stale = item.stale && item.lastProbeAt ? ' is-stale' : '';
+        const keys = item.enabled ? groupKeys.enabled : groupKeys.disabled;
+        const index = keys.indexOf(key);
+        const upDisabled = locked || index <= 0;
+        const downDisabled = locked || index < 0 || index >= keys.length - 1;
 
         return `<div class="pool-row${stale}" data-key="${fEsc(key)}">
             <input type="checkbox" class="pool-select" ${selected ? 'checked' : ''} ${locked ? 'disabled' : ''}>
@@ -366,7 +382,8 @@ function renderPool(type) {
             <span class="pool-metric pool-metric-tps">${tps}</span>
             <span class="pool-status">${renderStatus(item)}</span>
             <input type="checkbox" class="pool-enabled" ${item.enabled ? 'checked' : ''} ${locked ? 'disabled' : ''} title="启用 / 禁用">
-            <button class="pool-probe-one" ${locked ? 'disabled' : ''} title="单独测速（已降级的模型测速成功即可恢复）">⚡</button>
+            <button class="pool-move-up" ${upDisabled ? 'disabled' : ''} title="上移">▲</button>
+            <button class="pool-move-down" ${downDisabled ? 'disabled' : ''} title="下移">▼</button>
             <button class="pool-remove" ${locked ? 'disabled' : ''} title="从候选池移除">✕</button>
         </div>`;
     };
@@ -392,7 +409,7 @@ function renderPool(type) {
 function renderStatus(item) {
     // 降级优先展示：它已经不在路由里了，比"上次测速结果"更重要
     if (item.demoted) {
-        return '<span class="pool-badge demoted" title="出错后已停止路由，点 ⚡ 测速成功即可恢复">已降级</span>';
+        return '<span class="pool-badge demoted" title="出错后已停止路由，勾选后点测速成功即可恢复">已降级</span>';
     }
 
     if (!item.lastProbeAt) return '<span class="pool-badge muted">未测速</span>';
@@ -465,6 +482,23 @@ function syncPoolFooter(type) {
     }
 
     if (inv) inv.disabled = disabled;
+
+    syncPoolProbeButton(type);
+}
+
+/// 多选批量测速：没有勾选任何模型时按钮不可用
+function syncPoolProbeButton(type) {
+    const btn = document.getElementById(`poolProbe-${type}`);
+    if (!btn) return;
+
+    const probe = fastState.pool?.probe || {};
+    const running = !!probe.running;
+    const locked = isTypeLocked(type);
+    const count = fastState.poolSelected[type].size;
+
+    btn.disabled = running || count === 0;
+    const label = btn.querySelector('.probe-btn-label');
+    if (label) label.textContent = locked ? '测速中…' : (count > 0 ? `测速 ${count} 个` : '测速');
 }
 
 // ===== 交互 =====
@@ -677,11 +711,17 @@ async function changeSort(type, sortBy) {
 }
 
 async function startProbe(type) {
+    const items = Array.from(fastState.poolSelected[type]).map(decKey);
+    if (items.length === 0) {
+        showToast('请先勾选要测速的模型', 'error');
+        return;
+    }
+
     try {
         const res = await fetch(`${API_BASE}/pool/probe`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ type: type || null })
+            body: JSON.stringify({ type, items })
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data?.error?.message || '无法开始测速');
@@ -717,23 +757,48 @@ async function cancelProbe() {
     }
 }
 
-/// 单条测速：也是把"已降级"模型复位到正常排名的唯一入口
-async function probeOne(key) {
-    const item = decKey(key);
+/// 手动排序：在当前分组内上移/下移，并自动切换为手动排序
+async function movePoolItem(type, key, direction) {
+    if (isTypeLocked(type)) return;
+
+    const sortBy = fastState.pool?.settings?.[type]?.sortBy || 'ttft';
+    const sortFn = sortBy === 'manual'
+        ? (a, b) => {
+            const cmp = Number(a.manualOrder || 0) - Number(b.manualOrder || 0);
+            return cmp !== 0 ? cmp : new Date(a.addedAt) - new Date(b.addedAt);
+        }
+        : (a, b) => comparePoolMetric(a, b, sortBy);
+
+    const all = poolItemsOf(type);
+    const target = all.find(i => encKey(i.providerId, i.model) === key);
+    if (!target) return;
+
+    const enabled = all.filter(i => i.enabled).sort(sortFn);
+    const disabled = all.filter(i => !i.enabled).sort(sortFn);
+    const group = target.enabled ? enabled : disabled;
+    const index = group.findIndex(i => encKey(i.providerId, i.model) === key);
+    const swapIndex = index + direction;
+    if (index < 0 || swapIndex < 0 || swapIndex >= group.length) return;
+
+    [group[index], group[swapIndex]] = [group[swapIndex], group[index]];
+
+    // 顺序按“启用组在前、禁用组在后”提交，切换为手动排序后即可原样展示
+    const ordered = [...enabled, ...disabled];
 
     try {
-        const res = await fetch(`${API_BASE}/pool/probe`, {
+        const res = await fetch(`${API_BASE}/pool/items/reorder`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ items: [item] })
+            body: JSON.stringify({
+                type,
+                items: ordered.map(i => ({ providerId: i.providerId, model: i.model }))
+            })
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data?.error?.message || '无法开始测速');
+        const data = await res.json().catch(() => null);
+        if (!res.ok) throw new Error(data?.error?.message || '调整顺序失败');
 
-        showToast(`开始测速：${item.model}`);
         await refreshPool();
         renderAll();
-        startPolling();
     } catch (e) {
         showToast(e.message, 'error');
     }

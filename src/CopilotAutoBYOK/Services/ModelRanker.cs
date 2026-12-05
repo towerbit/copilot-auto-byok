@@ -11,6 +11,7 @@ public class ModelRanker : IModelRanker
 {
     public const string SortByTtft = "ttft";
     public const string SortByTps = "tps";
+    public const string SortByManual = "manual";
 
     /// <summary>
     /// 临时失败的冷却阶梯：1min → 2min → 5min → 10min（封顶）。
@@ -327,6 +328,7 @@ public class ModelRanker : IModelRanker
                 ProviderId = state.ProviderId,
                 Model = state.Model,
                 ProviderType = state.ProviderType,
+                ManualOrder = state.ManualOrder,
                 TtftMs = ttft,
                 Tps = tps,
                 Status = state.Status,
@@ -335,7 +337,16 @@ public class ModelRanker : IModelRanker
             });
         }
 
-        if (sortBy == SortByTps)
+        if (sortBy == SortByManual)
+        {
+            // 手动排序：按用户调整后的序号升序，未设置的按加入顺序
+            list.Sort((a, b) =>
+            {
+                var cmp = a.ManualOrder.CompareTo(b.ManualOrder);
+                return cmp != 0 ? cmp : a.AddedAt.CompareTo(b.AddedAt);
+            });
+        }
+        else if (sortBy == SortByTps)
         {
             // TPS 降序；无有效 TPS 的排最后，同分/无数据按加入顺序
             list.Sort((a, b) =>
@@ -425,7 +436,13 @@ public class ModelRanker : IModelRanker
         => string.Equals(providerType, "anthropic", StringComparison.OrdinalIgnoreCase);
 
     private static string NormalizeSortBy(string? sortBy)
-        => string.Equals(sortBy, SortByTps, StringComparison.OrdinalIgnoreCase) ? SortByTps : SortByTtft;
+    {
+        if (string.Equals(sortBy, SortByTps, StringComparison.OrdinalIgnoreCase))
+            return SortByTps;
+        if (string.Equals(sortBy, SortByManual, StringComparison.OrdinalIgnoreCase))
+            return SortByManual;
+        return SortByTtft;
+    }
 
     private static string Key(string providerId, string model) => $"{providerId}\u0000{model}";
 }

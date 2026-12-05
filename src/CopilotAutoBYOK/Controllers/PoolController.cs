@@ -146,11 +146,31 @@ public class PoolController : ControllerBase
             return BadRequest(new { error = new { message = $"type 必须是 {string.Join(" / ", SupportedTypes)}" } });
 
         var sortBy = request.SortBy?.Trim().ToLowerInvariant();
-        if (sortBy is not ("ttft" or "tps"))
-            return BadRequest(new { error = new { message = "sortBy 必须是 ttft 或 tps" } });
+        if (sortBy is not ("ttft" or "tps" or "manual"))
+            return BadRequest(new { error = new { message = "sortBy 必须是 ttft、tps 或 manual" } });
 
         _ranker.SetSortBy(request.Type, sortBy);
         return Ok(new { type = request.Type, sortBy = _ranker.GetSortBy(request.Type) });
+    }
+
+    /// <summary>手动调整顺序：按提交的完整顺序写入 ManualOrder，并自动切换为手动排序。</summary>
+    [HttpPost("items/reorder")]
+    public IActionResult ReorderItems([FromBody] PoolReorderRequest request)
+    {
+        if (!IsSupportedType(request.Type))
+            return BadRequest(new { error = new { message = $"type 必须是 {string.Join(" / ", SupportedTypes)}" } });
+
+        var locked = CheckLock(request.Items);
+        if (locked != null)
+            return locked;
+
+        var type = request.Type.Trim().ToLowerInvariant();
+        if (!_poolService.ReorderItems(type, request.Items))
+            return NotFound(new { error = new { message = "候选池为空" } });
+
+        // 手动调整后自动切换为手动排序
+        _ranker.SetSortBy(type, ModelRanker.SortByManual);
+        return Ok(new { type, sortBy = ModelRanker.SortByManual });
     }
 
     /// <summary>手动发起测速。type 为空表示测全部；同一时刻只允许一轮。</summary>

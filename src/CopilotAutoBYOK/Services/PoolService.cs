@@ -21,6 +21,7 @@ public class PoolService : IPoolService
             "Model"        TEXT    NOT NULL,
             "ProviderType" TEXT    NOT NULL DEFAULT 'openai',
             "Enabled"      INTEGER NOT NULL DEFAULT 1,
+            "ManualOrder"  INTEGER NOT NULL DEFAULT 0,
             "AddedAt"      TEXT    NOT NULL,
             "LastProbeAt"  TEXT    NULL,
             "TtftMs"       INTEGER NULL,
@@ -60,6 +61,18 @@ public class PoolService : IPoolService
         using var context = _contextFactory.CreateDbContext();
         context.Database.ExecuteSqlRaw(FastPoolItemsDdl);
         context.Database.ExecuteSqlRaw(AppSettingsDdl);
+
+        // 老库升级：EnsureCreated 不会给已存在的表补列，这里单独检查 ManualOrder
+        var columns = context.Database
+            .SqlQueryRaw<string>("SELECT name AS Value FROM pragma_table_info('FastPoolItems')")
+            .ToList();
+        if (!columns.Any(c => string.Equals(c, "ManualOrder", StringComparison.OrdinalIgnoreCase)))
+        {
+            context.Database.ExecuteSqlRaw(
+                "ALTER TABLE \"FastPoolItems\" ADD COLUMN \"ManualOrder\" INTEGER NOT NULL DEFAULT 0");
+            _logger.LogInformation("Added ManualOrder column to FastPoolItems");
+        }
+
         _logger.LogInformation("Fast pool schema ensured");
     }
 
@@ -72,7 +85,7 @@ public class PoolService : IPoolService
         if (!string.IsNullOrWhiteSpace(providerType))
             query = query.Where(x => x.ProviderType == providerType);
 
-        var rows = query.OrderBy(x => x.AddedAt).ToList();
+        var rows = query.OrderBy(x => x.ManualOrder).ThenBy(x => x.AddedAt).ToList();
         if (rows.Count == 0)
             return new List<PoolItemDto>();
 
@@ -91,6 +104,7 @@ public class PoolService : IPoolService
                 ProviderType = exists ? provider!.Type : row.ProviderType,
                 Model = row.Model,
                 Enabled = row.Enabled,
+                ManualOrder = row.ManualOrder,
                 AddedAt = row.AddedAt,
                 LastProbeAt = row.LastProbeAt,
                 TtftMs = row.TtftMs,
@@ -145,7 +159,7 @@ public class PoolService : IPoolService
             query = query.Where(x => x.ProviderType == providerType);
 
         // 先物化再反序列化：DeserializeSamples 无法被 EF 翻译成 SQL
-        var rows = query.OrderBy(x => x.AddedAt).ToList();
+        var rows = query.OrderBy(x => x.ManualOrder).ThenBy(x => x.AddedAt).ToList();
 
         return rows.Select(x => new PoolProbeState
         {
@@ -153,6 +167,7 @@ public class PoolService : IPoolService
             Model = x.Model,
             ProviderType = x.ProviderType,
             Enabled = x.Enabled,
+            ManualOrder = x.ManualOrder,
             AddedAt = x.AddedAt,
             LastProbeAt = x.LastProbeAt,
             Status = x.Status,
@@ -178,6 +193,13 @@ public class PoolService : IPoolService
             .Select(x => (x.ProviderId, x.Model))
             .ToHashSet();
 
+        // 新条目追加到对应协议手动顺序的末尾
+        var nextOrderByType = context.FastPoolItems.AsNoTracking()
+            .Select(x => new { x.ProviderType, x.ManualOrder })
+            .ToList()
+            .GroupBy(x => x.ProviderType, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.Max(x => x.ManualOrder) + 1, StringComparer.Ordinal);
+
         foreach (var item in items)
         {
             if (string.IsNullOrWhiteSpace(item.ProviderId) || string.IsNullOrWhiteSpace(item.Model))
@@ -199,12 +221,16 @@ public class PoolService : IPoolService
             if (!existing.Add((item.ProviderId, item.Model)))
                 continue;
 
+            nextOrderByType.TryGetValue(provider.Type, out var manualOrder);
+            nextOrderByType[provider.Type] = manualOrder + 1;
+
             context.FastPoolItems.Add(new FastPoolItemEntity
             {
                 ProviderId = item.ProviderId,
                 Model = item.Model,
                 ProviderType = provider.Type,
                 Enabled = true,
+                ManualOrder = manualOrder,
                 AddedAt = DateTime.UtcNow
             });
             result.Affected++;
@@ -250,6 +276,39 @@ public class PoolService : IPoolService
             return false;
 
         entity.Enabled = enabled;
+        context.SaveChanges();
+        return true;
+    }
+
+    public bool ReorderItems(string providerType, IEnumerable<PoolItemRef> ordered)
+    {
+        using var context = _contextFactory.CreateDbContext();
+        var rows = context.FastPoolItems
+            .Where(x => x.ProviderType == providerType)
+            .ToList();
+        if (rows.Count == 0)
+            return false;
+
+        var map = rows.ToDictionary(x => (x.ProviderId, x.Model));
+        var seen = new HashSet<(string, string)>();
+        var order = 0;
+
+        // 按前端给出的完整顺序重排；未出现的条目（理论上不会有）保持原有相对顺序排在最后
+        foreach (var item in ordered)
+        {
+            var key = (item.ProviderId, item.Model);
+            if (!map.TryGetValue(key, out var entity) || !seen.Add(key))
+                continue;
+
+            entity.ManualOrder = order++;
+        }
+
+        foreach (var row in rows.OrderBy(x => x.ManualOrder).ThenBy(x => x.AddedAt))
+        {
+            if (!seen.Contains((row.ProviderId, row.Model)))
+                row.ManualOrder = order++;
+        }
+
         context.SaveChanges();
         return true;
     }

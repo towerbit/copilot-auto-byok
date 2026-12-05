@@ -14,6 +14,10 @@ public class PoolItemDto
     public string Qualified => $"{ProviderName},{Model}";
 
     public bool Enabled { get; set; } = true;
+
+    /// <summary>手动排序序号（越小越靠前）。</summary>
+    public int ManualOrder { get; set; }
+
     public DateTime AddedAt { get; set; }
 
     public DateTime? LastProbeAt { get; set; }
@@ -66,8 +70,17 @@ public class PoolSortRequest
     /// <summary>openai / anthropic</summary>
     public string Type { get; set; } = "openai";
 
-    /// <summary>ttft / tps</summary>
+    /// <summary>ttft / tps / manual</summary>
     public string SortBy { get; set; } = "ttft";
+}
+
+/// <summary>手动调整候选池顺序：Items 为该协议下模型的完整目标顺序。</summary>
+public class PoolReorderRequest
+{
+    /// <summary>openai / anthropic</summary>
+    public string Type { get; set; } = "openai";
+
+    public List<PoolItemRef> Items { get; set; } = new();
 }
 
 public class ProbeRequest
@@ -119,6 +132,7 @@ public class PoolProbeState
     public string Model { get; set; } = "";
     public string ProviderType { get; set; } = "openai";
     public bool Enabled { get; set; }
+    public int ManualOrder { get; set; }
     public DateTime AddedAt { get; set; }
     public DateTime? LastProbeAt { get; set; }
     public string? Status { get; set; }

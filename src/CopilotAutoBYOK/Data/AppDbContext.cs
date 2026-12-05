@@ -199,6 +199,10 @@ public class FastPoolItemEntity
     public string Model { get; set; } = "";
     public string ProviderType { get; set; } = "openai";
     public bool Enabled { get; set; } = true;
+
+    /// <summary>手动排序序号（越小越靠前），仅在“手动排序”模式下参与排名。</summary>
+    public int ManualOrder { get; set; }
+
     public DateTime AddedAt { get; set; } = DateTime.UtcNow;
 
     public DateTime? LastProbeAt { get; set; }
