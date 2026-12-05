@@ -22,6 +22,15 @@ public interface IPoolService
     /// <summary>按给定顺序重排某协议下的候选池（只影响该 type）。</summary>
     bool ReorderItems(string providerType, IEnumerable<PoolItemRef> ordered);
 
+    /// <summary>
+    /// 提供商模型清单更新后同步候选池：移除已从 Models 删除或未在 VisibleModels 中的模型。
+    /// 返回移除数量。
+    /// </summary>
+    int SyncProviderItems(ProviderConfig provider);
+
+    /// <summary>提供商被删除后移除其全部候选池条目，返回移除数量。</summary>
+    int RemoveProviderItems(string providerId);
+
     /// <summary>排序模式等全局设置的读写。</summary>
     string GetSetting(string key, string fallback);
     void SetSetting(string key, string value);

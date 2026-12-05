@@ -313,6 +313,53 @@ public class PoolService : IPoolService
         return true;
     }
 
+    public int SyncProviderItems(ProviderConfig provider)
+    {
+        using var context = _contextFactory.CreateDbContext();
+        var models = new HashSet<string>(provider.Models ?? new List<string>(), StringComparer.Ordinal);
+        // VisibleModels 才是候选池的可选范围：模型还在 Models 里但被取消勾选，同样要移出候选池
+        var visible = new HashSet<string>(
+            (provider.VisibleModels ?? new List<string>()).Where(models.Contains),
+            StringComparer.Ordinal);
+
+        var rows = context.FastPoolItems
+            .Where(x => x.ProviderId == provider.Id)
+            .ToList();
+
+        var removed = 0;
+        foreach (var row in rows)
+        {
+            if (!visible.Contains(row.Model))
+            {
+                context.FastPoolItems.Remove(row);
+                removed++;
+                continue;
+            }
+
+            // 提供商类型变更时同步，避免候选池分组与路由协议不一致
+            row.ProviderType = provider.Type;
+        }
+
+        if (rows.Count > 0)
+            context.SaveChanges();
+
+        return removed;
+    }
+
+    public int RemoveProviderItems(string providerId)
+    {
+        using var context = _contextFactory.CreateDbContext();
+        var rows = context.FastPoolItems
+            .Where(x => x.ProviderId == providerId)
+            .ToList();
+        if (rows.Count == 0)
+            return 0;
+
+        context.FastPoolItems.RemoveRange(rows);
+        context.SaveChanges();
+        return rows.Count;
+    }
+
     // ===== 全局设置 =====
 
     public string GetSetting(string key, string fallback)

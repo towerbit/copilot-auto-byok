@@ -19,11 +19,19 @@ public class AdminController : ControllerBase
 {
     private readonly IConfigService _configService;
     private readonly LogCleanupService _logCleanupService;
+    private readonly IPoolService _poolService;
+    private readonly IModelRanker _ranker;
 
-    public AdminController(IConfigService configService, LogCleanupService logCleanupService)
+    public AdminController(
+        IConfigService configService,
+        LogCleanupService logCleanupService,
+        IPoolService poolService,
+        IModelRanker ranker)
     {
         _configService = configService;
         _logCleanupService = logCleanupService;
+        _poolService = poolService;
+        _ranker = ranker;
     }
 
     [HttpGet("config")]
@@ -73,7 +81,12 @@ public class AdminController : ControllerBase
         try
         {
             _configService.UpdateProvider(provider);
-            return Ok(new { message = "Provider updated" });
+
+            // 模型清单变化后，候选池里已删除 / 取消可见的模型要同步清理
+            var removed = _poolService.SyncProviderItems(provider);
+            _ranker.Invalidate();
+
+            return Ok(new { message = "Provider updated", removedFromPool = removed });
         }
         catch (InvalidOperationException ex)
         {
@@ -84,8 +97,12 @@ public class AdminController : ControllerBase
     [HttpDelete("providers/{id}")]
     public IActionResult DeleteProvider(string id)
     {
+        // 提供商删除后，其候选池条目不再可用，直接清理，避免继续占用路由候选位
+        var removed = _poolService.RemoveProviderItems(id);
         _configService.DeleteProvider(id);
-        return Ok(new { message = "Provider deleted" });
+        _ranker.Invalidate();
+
+        return Ok(new { message = "Provider deleted", removedFromPool = removed });
     }
 
     [HttpPost("providers/fetch-models")]

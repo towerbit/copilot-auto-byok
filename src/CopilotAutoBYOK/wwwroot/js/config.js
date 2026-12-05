@@ -571,7 +571,10 @@ async function updateProvider(btn, id) {
             throw new Error(err.error || '更新失败');
         }
 
-        showToast('更新成功');
+        const data = await res.json().catch(() => null);
+        showToast(data?.removedFromPool > 0
+            ? `更新成功，已从候选池移除 ${data.removedFromPool} 个不可用模型`
+            : '更新成功');
         dialog.closest('.dialog-overlay').remove();
         loadConfig();
     } catch (err) {
@@ -583,8 +586,13 @@ async function deleteProvider(id) {
     if (!confirm('确定要删除此提供商吗？')) return;
 
     try {
-        await fetch(`${API_BASE}/providers/${id}`, { method: 'DELETE' });
-        showToast('已删除');
+        const res = await fetch(`${API_BASE}/providers/${id}`, { method: 'DELETE' });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) throw new Error(data?.error || '删除失败');
+
+        showToast(data?.removedFromPool > 0
+            ? `已删除，并从候选池移除 ${data.removedFromPool} 个模型`
+            : '已删除');
         loadConfig();
     } catch (err) {
         showToast('删除失败: ' + err.message, 'error');
