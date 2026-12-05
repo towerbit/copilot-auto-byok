@@ -22,6 +22,13 @@ public class AuthMiddleware
     {
         var path = context.Request.Path.Value ?? "";
 
+        // 本机（127.0.0.1 / ::1）请求不检查 API 密钥，避免把自己锁在外面
+        if (LocalRequestHelper.IsLocal(context))
+        {
+            await _next(context);
+            return;
+        }
+
         // Skip auth for static files, admin API, and fallback routes
         if (path.StartsWith("/css/", StringComparison.OrdinalIgnoreCase) ||
             path.StartsWith("/js/", StringComparison.OrdinalIgnoreCase) ||

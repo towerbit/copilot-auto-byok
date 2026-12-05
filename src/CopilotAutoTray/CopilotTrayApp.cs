@@ -6,7 +6,6 @@ using System.Drawing;
 using System.IO;
 using System.Management;
 using System.Reflection;
-using System.Threading;
 using System.Windows.Forms;
 
 namespace copilot_auto_tray

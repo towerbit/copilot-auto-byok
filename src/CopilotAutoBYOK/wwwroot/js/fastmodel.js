@@ -10,6 +10,10 @@ const fastState = {
     candidates: { openai: [], anthropic: [] },
     selected: { openai: new Set(), anthropic: new Set() },
     poolSelected: { openai: new Set(), anthropic: new Set() },
+    poolCollapsed: {
+        openai: { enabled: false, disabled: false },
+        anthropic: { enabled: false, disabled: false }
+    },
     pollTimer: null,
     cancelling: false,
     loaded: false
@@ -76,6 +80,14 @@ function bindFastModelEvents() {
         });
 
         poolList.addEventListener('click', e => {
+            const label = e.target.closest('.pool-group-label');
+            if (label) {
+                const group = label.dataset.group;
+                fastState.poolCollapsed[type][group] = !fastState.poolCollapsed[type][group];
+                renderPool(type);
+                return;
+            }
+
             const row = e.target.closest('.pool-row');
             if (!row) return;
 
@@ -263,7 +275,9 @@ function renderCandidates(type) {
 
     // 左右互斥：已经在池里的不再出现在左列
     const available = fastState.candidates[type].filter(c => !inPool.has(encKey(c.providerId, c.model)));
-    const list = available.filter(c => !search || (c.qualified || '').toLowerCase().includes(search));
+    const list = available
+        .filter(c => !search || (c.qualified || '').toLowerCase().includes(search))
+        .sort((a, b) => (a.qualified || '').localeCompare(b.qualified || ''));
 
     // 只清理“已加入池子 / 已不存在”的选中项，搜索过滤不影响已选
     const availableKeys = new Set(available.map(c => encKey(c.providerId, c.model)));
@@ -297,6 +311,22 @@ function renderCandidates(type) {
     syncCandidateFooter(type);
 }
 
+function comparePoolMetric(a, b, sortBy) {
+    const aValue = sortBy === 'tps' ? a.tps : a.ttftMs;
+    const bValue = sortBy === 'tps' ? b.tps : b.ttftMs;
+    const aHas = aValue !== null && aValue !== undefined;
+    const bHas = bValue !== null && bValue !== undefined;
+    if (aHas !== bHas) return aHas ? -1 : 1;
+    if (aHas) {
+        // TTFT 越小越好，TPS 越大越好
+        const cmp = sortBy === 'tps'
+            ? Number(bValue) - Number(aValue)
+            : Number(aValue) - Number(bValue);
+        if (cmp !== 0) return cmp;
+    }
+    return new Date(a.addedAt) - new Date(b.addedAt);
+}
+
 function renderPool(type) {
     const container = document.getElementById(`poolList-${type}`);
     if (!container) return;
@@ -316,8 +346,12 @@ function renderPool(type) {
         return;
     }
 
+    const sortBy = fastState.pool?.settings?.[type]?.sortBy || 'ttft';
+    const enabled = list.filter(i => i.enabled).sort((a, b) => comparePoolMetric(a, b, sortBy));
+    const disabled = list.filter(i => !i.enabled).sort((a, b) => comparePoolMetric(a, b, sortBy));
+
     const locked = isTypeLocked(type);
-    container.innerHTML = list.map(item => {
+    const rowHtml = item => {
         const key = encKey(item.providerId, item.model);
         const selected = fastState.poolSelected[type].has(key);
         const ttft = item.ttftMs ? `${item.ttftMs}ms` : '—';
@@ -335,7 +369,22 @@ function renderPool(type) {
             <button class="pool-probe-one" ${locked ? 'disabled' : ''} title="单独测速（已降级的模型测速成功即可恢复）">⚡</button>
             <button class="pool-remove" ${locked ? 'disabled' : ''} title="从候选池移除">✕</button>
         </div>`;
-    }).join('');
+    };
+
+    const groupLabel = (group, title, count) => {
+        const collapsed = !!fastState.poolCollapsed[type][group];
+        return `<div class="pool-group-label${collapsed ? ' is-collapsed' : ''}" data-group="${group}"
+            title="${collapsed ? '展开' : '折叠'}">
+            <span>${title} · ${count}</span>
+            <span class="pool-group-toggle">${collapsed ? '▸' : '▾'}</span>
+        </div>`;
+    };
+
+    container.innerHTML =
+        (enabled.length ? groupLabel('enabled', '已启用', enabled.length) +
+            (fastState.poolCollapsed[type].enabled ? '' : enabled.map(rowHtml).join('')) : '') +
+        (disabled.length ? groupLabel('disabled', '已禁用', disabled.length) +
+            (fastState.poolCollapsed[type].disabled ? '' : disabled.map(rowHtml).join('')) : '');
 
     syncPoolFooter(type);
 }

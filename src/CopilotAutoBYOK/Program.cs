@@ -12,6 +12,7 @@ var builder = WebApplication.CreateBuilder(args);
 
 // Add services
 builder.Services.AddMemoryCache();
+builder.Services.Configure<BasicAuthOptions>(builder.Configuration.GetSection(BasicAuthOptions.SectionName));
 builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>
@@ -112,6 +113,8 @@ app.Services.GetRequiredService<IPoolService>().EnsureSchema();
 // Configure HTTP pipeline
 app.UseMiddleware<copilot_auto_byok.Middleware.GlobalExceptionMiddleware>();
 app.UseCors();
+// BASIC 鉴权需放在静态文件之前，才能保护页面；本机请求会自动跳过
+app.UseMiddleware<BasicAuthMiddleware>();
 app.UseDefaultFiles();
 app.UseStaticFiles();
 

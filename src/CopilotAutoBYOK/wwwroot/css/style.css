@@ -2215,6 +2215,34 @@ textarea {
     font-family: var(--font-mono);
 }
 
+/* ── 候选池分组标题 ─────────────────────────────────────── */
+.pool-group-label {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding: 6px var(--space-2);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-tertiary);
+    background: var(--bg-base);
+    border-top: 1px solid var(--border-default);
+    cursor: pointer;
+    user-select: none;
+}
+
+.pool-group-label:hover { color: var(--text-primary); }
+
+.pool-group-toggle {
+    font-size: 18px;
+    font-weight: 700;
+    line-height: 1;
+    color: var(--text-primary);
+}
+
 /* ── 右列行（带排名与测速结果） ─────────────────────────── */
 .pool-row {
     display: grid;

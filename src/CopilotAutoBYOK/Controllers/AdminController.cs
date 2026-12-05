@@ -1,10 +1,8 @@
-using Microsoft.AspNetCore.Mvc;
-using copilot_auto_byok.Services;
 using copilot_auto_byok.Models;
-using System;
+using copilot_auto_byok.Services;
+using Microsoft.AspNetCore.Mvc;
 using System.Reflection;
 using System.Text.Json;
-using Microsoft.Extensions.Logging.Abstractions;
 
 namespace copilot_auto_byok.Controllers;
 
@@ -229,15 +227,13 @@ public class AdminController : ControllerBase
         return Ok(new { message = "AutoCopilot binding updated" });
     }
 
-    [Obsolete("访问密钥功能已弃用，不再从 UI 暴露，仅保留接口兼容性。")]
     [HttpGet("keys")]
     public IActionResult GetApiKeys()
     {
         var keys = _configService.GetApiKeys();
-        return Ok(keys.Select(k => new { k.Id, k.Name, k.CreatedAt }));
+        return Ok(keys.Select(k => new { k.Id, k.Name, k.Key, k.CreatedAt }));
     }
 
-    [Obsolete("访问密钥功能已弃用，不再从 UI 暴露，仅保留接口兼容性。")]
     [HttpPost("keys")]
     public IActionResult AddApiKey([FromBody] ApiKeyConfig key)
     {
@@ -250,7 +246,6 @@ public class AdminController : ControllerBase
         return Ok(new { key.Id, key.Name, key.CreatedAt });
     }
 
-    [Obsolete("访问密钥功能已弃用，不再从 UI 暴露，仅保留接口兼容性。")]
     [HttpDelete("keys/{id}")]
     public IActionResult RemoveApiKey(string id)
     {

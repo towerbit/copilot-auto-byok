@@ -14,25 +14,24 @@ document.addEventListener('DOMContentLoaded', () => {
 
 async function loadConfig() {
     try {
-        //const [configRes, providersRes, autocopilotRes, keysRes, byokRes] = await Promise.all([
-        const [configRes, providersRes, autocopilotRes, byokRes] = await Promise.all([
+        const [configRes, providersRes, autocopilotRes, keysRes, byokRes] = await Promise.all([
             fetch(`${API_BASE}/config`),
             fetch(`${API_BASE}/providers`),
             fetch(`${API_BASE}/autocopilot`),
-            //fetch(`${API_BASE}/keys`),
+            fetch(`${API_BASE}/keys`),
             fetch(`${API_BASE}/byok`)
         ]);
 
         config = await configRes.json();
         providers = await providersRes.json();
         autocopilot = await autocopilotRes.json();
-        //apiKeys = await keysRes.json();
+        apiKeys = await keysRes.json();
         byokEnv = await byokRes.json();
 
         renderProviders();
         renderAutoCopilot();
         updateAutoCopilotBindingSummary();
-        //renderApiKeys();
+        renderApiKeys();
         renderConnectionInfo();
         renderByokForm();
     } catch (err) {
@@ -294,6 +293,10 @@ function onProviderTypeChange(radio) {
     }
 }
 
+function sortModelNames(models) {
+    return [...(models || [])].sort((a, b) => String(a).localeCompare(String(b)));
+}
+
 async function fetchModelsFromProvider(btn) {
     const dialog = btn.closest('.dialog');
     const baseUrl = dialog.querySelector('.providerBaseUrl').value.trim();
@@ -321,15 +324,16 @@ async function fetchModelsFromProvider(btn) {
         const modelsInput = dialog.querySelector('.providerModels');
 
         if (data.models && data.models.length > 0) {
-            list.innerHTML = data.models.map(m => `
+            const models = sortModelNames(data.models);
+            list.innerHTML = models.map(m => `
                 <label class="model-checkbox">
                     <input type="checkbox" value="${escapeHtml(m)}" checked>
                     <span class="model-name">${escapeHtml(m)}</span>
                 </label>
             `).join('');
             container.style.display = 'block';
-            modelsInput.value = data.models.join(', ');
-            showToast(`成功获取 ${data.models.length} 个模型`);
+            modelsInput.value = models.join(', ');
+            showToast(`成功获取 ${models.length} 个模型`);
         } else if (data.error) {
             showToast(data.error, 'warning');
         } else {
@@ -352,7 +356,7 @@ function onManualModelsInput(input) {
     const dialog = input.closest('.dialog');
     const container = dialog.querySelector('#fetchedModelsContainer');
     const list = dialog.querySelector('#fetchedModelsList');
-    const models = input.value.split(',').map(s => s.trim()).filter(Boolean);
+    const models = sortModelNames(input.value.split(',').map(s => s.trim()).filter(Boolean));
 
     if (models.length > 0) {
         list.innerHTML = models.map(m => `
@@ -433,7 +437,7 @@ function editProvider(id) {
     const p = providers.find(x => x.id === id);
     if (!p) return;
 
-    const allModels = p.models || [];
+    const allModels = sortModelNames(p.models || []);
     const visibleSet = new Set(p.visibleModels || []);
 
     const overlay = document.createElement('div');
@@ -684,7 +688,12 @@ async function switchAutoCopilotModel(type) {
 }
 
 // ===== API Keys =====
-/* 与 访问密钥 相关，包括渲染列表、添加、删除等操作，暂时停用
+function maskApiKey(key) {
+    if (!key) return '';
+    if (key.length <= 15) return key;
+    return key.slice(0, 9) + '...' + key.slice(-6);
+}
+
 function renderApiKeys() {
     const list = document.getElementById('keysList');
     if (!list) return;
@@ -698,9 +707,13 @@ function renderApiKeys() {
         <div class="key-item">
             <div class="key-info">
                 <div class="key-name">${escapeHtml(k.name)}</div>
+                <div class="key-meta" style="font-family:var(--font-mono)">${escapeHtml(maskApiKey(k.key))}</div>
                 <div class="key-meta">创建于 ${new Date(k.createdAt).toLocaleString('zh-CN')}</div>
             </div>
-            <button class="btn btn-danger btn-sm" onclick="deleteApiKey('${k.id}')">删除</button>
+            <div style="display:flex;gap:8px;align-items:center">
+                <button class="btn btn-secondary btn-sm" onclick="copyApiKey('${k.id}')" title="复制完整密钥">复制</button>
+                <button class="btn btn-danger btn-sm" onclick="deleteApiKey('${k.id}')">删除</button>
+            </div>
         </div>
     `).join('');
 }
@@ -729,13 +742,18 @@ function showAddKeyDialog() {
                     <input type="text" class="keyName" placeholder="例如：生产环境密钥" autofocus>
                 </div>
                 <div class="form-group">
-                    <label>密钥值 <span style="color:var(--text-tertiary);font-size:12px;font-weight:400">（已自动生成，可修改）</span></label>
+                    <label>密钥值 <span style="color:var(--text-tertiary);font-size:12px;font-weight:400">（已自动生成，可重新生成）</span></label>
                     <div style="display:flex;gap:8px;align-items:center">
                         <input type="text" class="keyValue" value="${generateApiKey()}" readonly
                             style="font-family:var(--font-mono);font-size:13px;background:var(--bg-base);color:var(--text-secondary);flex:1">
                         <button class="btn btn-secondary" onclick="regenerateKey(this)" title="重新生成" style="flex-shrink:0;padding:8px 12px">
                             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:16px;height:16px">
                                 <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+                            </svg>
+                        </button>
+                        <button class="btn btn-secondary" onclick="copyGeneratedKey(this)" title="复制密钥" aria-label="复制密钥" style="flex-shrink:0;padding:8px 12px">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:16px;height:16px">
+                                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
                             </svg>
                         </button>
                     </div>
@@ -755,6 +773,38 @@ function regenerateKey(btn) {
     const dialog = btn.closest('.dialog');
     const input = dialog.querySelector('.keyValue');
     if (input) input.value = generateApiKey();
+}
+
+async function copyTextToClipboard(text) {
+    try {
+        await navigator.clipboard.writeText(text);
+        showToast('已复制到剪贴板');
+    } catch {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        textarea.remove();
+        showToast('已复制到剪贴板');
+    }
+}
+
+async function copyGeneratedKey(btn) {
+    const dialog = btn.closest('.dialog');
+    const input = dialog?.querySelector('.keyValue');
+    if (input) await copyTextToClipboard(input.value);
+}
+
+async function copyApiKey(id) {
+    const item = (apiKeys || []).find(k => k.id === id);
+    if (!item || !item.key) {
+        showToast('未找到密钥', 'error');
+        return;
+    }
+    await copyTextToClipboard(item.key);
 }
 
 async function saveApiKey(btn) {
@@ -798,7 +848,6 @@ async function deleteApiKey(id) {
         showToast('删除失败: ' + err.message, 'error');
     }
 }
-*/
 
 // ===== BYOK Form =====
 function renderByokForm() {
