@@ -279,6 +279,23 @@ body {
     line-height: 1.2;
 }
 
+/* 页面标题右侧的模型名 + 复制按钮（与标题同一行） */
+.page-title-extra {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    margin-left: var(--space-2);
+    vertical-align: middle;
+}
+
+.page-title-extra code {
+    font-family: var(--font-mono);
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: 0;
+    color: var(--accent);
+}
+
 .page-desc {
     font-size: 13px;
     color: var(--text-secondary);
@@ -485,32 +502,42 @@ body {
     flex-shrink: 0;
 }
 
+/* 两组绑定竖向排列，每组内标签与下拉框水平排列 */
 .model-binding-controls {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(240px, 1fr));
-    gap: var(--space-4);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
     min-width: 320px;
     flex: 1;
-    align-items: start;
 }
 
 .model-binding-control {
     display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
+    flex-direction: row;
+    align-items: center;
+    gap: var(--space-3);
     min-width: 0;
 }
 
-.model-binding-controls .status-msg {
-    grid-column: 1 / -1;
+.model-binding-control > .fluent-select-wrapper {
+    flex: 1;
+    min-width: 0;
 }
 
 .model-binding-control label {
+    flex: none;
+    min-width: 108px;
     font-size: 12px;
     font-weight: 500;
     color: var(--text-secondary);
     text-transform: uppercase;
     letter-spacing: 0.4px;
+}
+
+/* 状态提示与下拉框左对齐（缩进 = 标签宽 + 行间距） */
+.model-binding-controls .status-msg {
+    margin-top: 0;
+    padding-left: calc(108px + var(--space-3));
 }
 
 /* ── Fluent Select ─────────────────────────────────────────── */
@@ -1024,6 +1051,18 @@ body {
 
 .btn-danger:hover {
     background: var(--error);
+    color: #fff;
+}
+
+/* 告警色按钮：可恢复但需要谨慎的操作（如批量移除） */
+.btn-warning {
+    background: var(--warning-bg);
+    color: var(--warning);
+    border: 1px solid var(--warning);
+}
+
+.btn-warning:hover:not(:disabled) {
+    background: var(--warning);
     color: #fff;
 }
 
@@ -1950,8 +1989,22 @@ textarea {
     }
 
     .model-binding-controls {
-        grid-template-columns: 1fr;
         min-width: 0;
+    }
+
+    /* 窄屏下标签回到下拉框上方，避免挤压输入框 */
+    .model-binding-control {
+        flex-direction: column;
+        align-items: stretch;
+        gap: var(--space-2);
+    }
+
+    .model-binding-control label {
+        min-width: 0;
+    }
+
+    .model-binding-controls .status-msg {
+        padding-left: 0;
     }
 }
 
@@ -2155,8 +2208,14 @@ textarea {
     background: rgba(127, 127, 127, .06);
 }
 
-/* 只有主操作按钮靠右，全选/反选留在左侧成组 */
+/* 只有主操作按钮靠右，全选/反选留在左侧成组（候选池的全选/反选已移到分组栏） */
 .shuttle-col-foot .btn:last-child { margin-left: auto; }
+
+/* 候选池底部只剩“移除”，靠左与“←”方向、列位置保持一致 */
+.shuttle-col-pool .shuttle-col-foot .btn {
+    margin-left: 0;
+    margin-right: auto;
+}
 
 .btn-sm {
     min-height: 26px;
@@ -2222,7 +2281,6 @@ textarea {
     z-index: 1;
     display: flex;
     align-items: center;
-    justify-content: space-between;
     gap: var(--space-2);
     padding: 6px var(--space-2);
     font-size: 12px;
@@ -2236,7 +2294,46 @@ textarea {
 
 .pool-group-label:hover { color: var(--text-primary); }
 
+/* 标题占满剩余空间，把全选/反选推到右侧（分组栏右对齐） */
+.pool-group-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.pool-group-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex: none;
+}
+
+.pool-group-btn {
+    padding: 0 6px;
+    height: 18px;
+    font-size: 11px;
+    font-weight: 400;
+    line-height: 1;
+    color: var(--text-secondary);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+}
+
+.pool-group-btn:hover:not(:disabled) {
+    color: var(--text-primary);
+    background: rgba(127, 127, 127, .14);
+}
+
+.pool-group-btn.is-active { color: var(--accent); }
+
+.pool-group-btn:disabled { opacity: .45; cursor: not-allowed; }
+
 .pool-group-toggle {
+    flex: none;
     font-size: 18px;
     font-weight: 700;
     line-height: 1;
@@ -2246,7 +2343,7 @@ textarea {
 /* ── 右列行（带排名与测速结果） ─────────────────────────── */
 .pool-row {
     display: grid;
-    grid-template-columns: 16px 22px minmax(0, 1fr) 58px 54px 64px 18px 18px 18px 18px;
+    grid-template-columns: 16px 22px minmax(0, 1fr) 58px 54px 64px 30px 18px 18px;
     align-items: center;
     gap: var(--space-1);
     padding: 5px var(--space-2);
@@ -2274,22 +2371,53 @@ textarea {
     color: var(--text-secondary);
 }
 
-.pool-row.is-stale .pool-metric { color: var(--warning); }
+/* 数据超过 24 小时：只降低颜色强度，字体字号保持不变 */
+.pool-row.is-stale .pool-metric { color: var(--text-tertiary); }
 
 .pool-status { text-align: center; }
 
-.pool-remove {
+/* 启用 / 停用：checkbox 外观改为开关 */
+.pool-enabled {
+    appearance: none;
+    -webkit-appearance: none;
+    position: relative;
+    width: 26px;
+    height: 14px;
+    margin: 0;
     padding: 0;
-    background: none;
     border: none;
-    color: var(--text-tertiary);
-    font-size: 12px;
-    line-height: 1;
+    border-radius: 7px;
+    background: rgba(127, 127, 127, .45);
     cursor: pointer;
+    transition: background var(--transition-fast);
+    justify-self: center;
 }
 
-.pool-remove:hover { color: var(--error); }
-.pool-remove:disabled { opacity: .3; cursor: not-allowed; }
+.pool-enabled::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .25);
+    transition: transform var(--transition-fast);
+}
+
+.pool-enabled:checked { background: var(--accent); }
+.pool-enabled:checked::after { transform: translateX(12px); }
+
+.pool-enabled:hover:not(:disabled) { background: rgba(127, 127, 127, .65); }
+.pool-enabled:checked:hover:not(:disabled) { background: var(--accent-hover); }
+
+.pool-enabled:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: 2px;
+}
+
+.pool-enabled:disabled { opacity: .4; cursor: not-allowed; }
 
 .pool-move-up,
 .pool-move-down {

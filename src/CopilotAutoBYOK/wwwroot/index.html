@@ -477,7 +477,17 @@
             <section id="fastmodel" class="tab-content">
                 <div class="page-header">
                     <div>
-                        <h2>快速模型</h2>
+                        <h2>快速模型
+                            <span class="page-title-extra">
+                                <code id="fastModelCode">fast-copilot</code>
+                                <button onclick="copyText('fast-copilot')" class="btn-icon" title="复制">
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                        <rect x="9" y="9" width="13" height="13" rx="2" />
+                                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                                    </svg>
+                                </button>
+                            </span>
+                        </h2>
                         <p class="page-desc">
                             把模型加入候选池并测速，请求 <code>fast-copilot</code> 时按排名路由；
                             遇到 429 / 5xx 会自动切换到下一个候选。池中没有可用模型时直接返回 503，不会回退 auto-copilot。
@@ -560,9 +570,7 @@
                             </div>
                             <div class="shuttle-list pool-list" id="poolList-openai" title="双击行可快速移除"></div>
                             <div class="shuttle-col-foot">
-                                <button type="button" class="btn btn-ghost btn-sm" id="poolAll-openai" onclick="toggleAllPool('openai')">全选</button>
-                                <button type="button" class="btn btn-ghost btn-sm" id="poolInv-openai" onclick="invertPool('openai')">反选</button>
-                                <button class="btn btn-primary" id="poolRemove-openai" onclick="removeSelected('openai')">← 移除</button>
+                                <button class="btn btn-warning" id="poolRemove-openai" onclick="removeSelected('openai')">← 移除</button>
                             </div>
                         </div>
                     </div>
@@ -614,9 +622,7 @@
                             </div>
                             <div class="shuttle-list pool-list" id="poolList-anthropic" title="双击行可快速移除"></div>
                             <div class="shuttle-col-foot">
-                                <button type="button" class="btn btn-ghost btn-sm" id="poolAll-anthropic" onclick="toggleAllPool('anthropic')">全选</button>
-                                <button type="button" class="btn btn-ghost btn-sm" id="poolInv-anthropic" onclick="invertPool('anthropic')">反选</button>
-                                <button class="btn btn-primary" id="poolRemove-anthropic" onclick="removeSelected('anthropic')">← 移除</button>
+                                <button class="btn btn-warning" id="poolRemove-anthropic" onclick="removeSelected('anthropic')">← 移除</button>
                             </div>
                         </div>
                     </div>

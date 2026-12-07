@@ -8,11 +8,22 @@ let byokEnv = null;
 
 // ===== Initialization =====
 document.addEventListener('DOMContentLoaded', () => {
-    loadConfig();
+    loadConfigWithRetry();
     setupNavigation();
 });
 
-async function loadConfig() {
+// 服务刚启动时接口可能尚未就绪，失败后重试几次，避免只弹一个 toast 就停在空页面
+async function loadConfigWithRetry(maxAttempts = 3) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const ok = await loadConfig(attempt !== maxAttempts);
+        if (ok) return;
+        if (attempt < maxAttempts) {
+            await new Promise(resolve => setTimeout(resolve, 500 * attempt));
+        }
+    }
+}
+
+async function loadConfig(silent = false) {
     try {
         const [configRes, providersRes, autocopilotRes, keysRes, byokRes] = await Promise.all([
             fetch(`${API_BASE}/config`),
@@ -34,8 +45,10 @@ async function loadConfig() {
         renderApiKeys();
         renderConnectionInfo();
         renderByokForm();
+        return true;
     } catch (err) {
-        showToast('加载配置失败: ' + err.message, 'error');
+        if (!silent) showToast('加载配置失败: ' + err.message, 'error');
+        return false;
     }
 }
 

@@ -14,6 +14,11 @@ const fastState = {
         openai: { enabled: false, disabled: false },
         anthropic: { enabled: false, disabled: false }
     },
+    // 当前渲染的分组键（已按搜索过滤），分组内的全选/反选只作用于这些键
+    poolGroups: {
+        openai: { enabled: [], disabled: [] },
+        anthropic: { enabled: [], disabled: [] }
+    },
     pollTimer: null,
     cancelling: false,
     loaded: false
@@ -80,6 +85,14 @@ function bindFastModelEvents() {
         });
 
         poolList.addEventListener('click', e => {
+            const groupBtn = e.target.closest('.pool-group-label [data-group-action]');
+            if (groupBtn) {
+                const group = groupBtn.closest('.pool-group-label').dataset.group;
+                if (groupBtn.dataset.groupAction === 'all') toggleGroupPool(type, group);
+                else invertGroupPool(type, group);
+                return;
+            }
+
             const label = e.target.closest('.pool-group-label');
             if (label) {
                 const group = label.dataset.group;
@@ -95,8 +108,6 @@ function bindFastModelEvents() {
                 movePoolItem(type, row.dataset.key, -1);
             } else if (e.target.classList.contains('pool-move-down')) {
                 movePoolItem(type, row.dataset.key, 1);
-            } else if (e.target.classList.contains('pool-remove')) {
-                removeItems(type, [row.dataset.key]);
             }
         });
 
@@ -338,6 +349,7 @@ function renderPool(type) {
         const emptyText = ordered.length === 0
             ? '候选池为空，请从左侧添加模型'
             : '没有匹配的模型';
+        fastState.poolGroups[type] = { enabled: [], disabled: [] };
         container.innerHTML = `<div class="shuttle-empty">${fEsc(emptyText)}</div>`;
         syncPoolFooter(type);
         return;
@@ -381,18 +393,27 @@ function renderPool(type) {
             <span class="pool-metric">${ttft}</span>
             <span class="pool-metric pool-metric-tps">${tps}</span>
             <span class="pool-status">${renderStatus(item)}</span>
-            <input type="checkbox" class="pool-enabled" ${item.enabled ? 'checked' : ''} ${locked ? 'disabled' : ''} title="启用 / 禁用">
+            <input type="checkbox" class="pool-enabled" role="switch" ${item.enabled ? 'checked' : ''} ${locked ? 'disabled' : ''} title="${item.enabled ? '已启用，点击停用' : '已停用，点击启用'}">
             <button class="pool-move-up" ${upDisabled ? 'disabled' : ''} title="上移">▲</button>
             <button class="pool-move-down" ${downDisabled ? 'disabled' : ''} title="下移">▼</button>
-            <button class="pool-remove" ${locked ? 'disabled' : ''} title="从候选池移除">✕</button>
         </div>`;
+    };
+
+    fastState.poolGroups[type] = {
+        enabled: enabled.map(i => encKey(i.providerId, i.model)),
+        disabled: disabled.map(i => encKey(i.providerId, i.model))
     };
 
     const groupLabel = (group, title, count) => {
         const collapsed = !!fastState.poolCollapsed[type][group];
+        const groupLocked = collapsed || locked;
         return `<div class="pool-group-label${collapsed ? ' is-collapsed' : ''}" data-group="${group}"
             title="${collapsed ? '展开' : '折叠'}">
-            <span>${title} · ${count}</span>
+            <span class="pool-group-title">${title} · ${count}</span>
+            <span class="pool-group-actions">
+                <button type="button" class="pool-group-btn" data-group-action="all" title="全选本分组的模型" ${groupLocked ? 'disabled' : ''}>全选</button>
+                <button type="button" class="pool-group-btn" data-group-action="invert" title="反选本分组的模型" ${groupLocked ? 'disabled' : ''}>反选</button>
+            </span>
             <span class="pool-group-toggle">${collapsed ? '▸' : '▾'}</span>
         </div>`;
     };
@@ -462,28 +483,41 @@ function syncCandidateFooter(type) {
 
 function syncPoolFooter(type) {
     const btn = document.getElementById(`poolRemove-${type}`);
-    const all = document.getElementById(`poolAll-${type}`);
-    const inv = document.getElementById(`poolInv-${type}`);
-    const rows = poolRows(type);
     const count = fastState.poolSelected[type].size;
     const locked = isTypeLocked(type);
-    const allSelected = rows.length > 0 && rows.every(row => fastState.poolSelected[type].has(row.dataset.key));
-    const disabled = rows.length === 0 || locked;
 
     if (btn) {
         btn.disabled = count === 0 || locked;
         btn.textContent = count > 0 ? `← 移除 ${count} 个` : '← 移除';
     }
 
-    if (all) {
-        all.disabled = disabled;
-        all.classList.toggle('is-active', allSelected);
-        all.textContent = allSelected ? '取消全选' : '全选';
-    }
-
-    if (inv) inv.disabled = disabled;
-
+    syncPoolGroupButtons(type);
     syncPoolProbeButton(type);
+}
+
+/// 同步每个分组标题栏里的全选/反选按钮（分组各自独立）
+function syncPoolGroupButtons(type) {
+    const container = document.getElementById(`poolList-${type}`);
+    if (!container) return;
+
+    const locked = isTypeLocked(type);
+    container.querySelectorAll('.pool-group-label').forEach(label => {
+        const group = label.dataset.group;
+        const collapsed = !!fastState.poolCollapsed[type][group];
+        const keys = poolGroupKeys(type, group);
+        const allSelected = keys.length > 0 && keys.every(k => fastState.poolSelected[type].has(k));
+        const disabled = locked || collapsed || keys.length === 0;
+
+        const all = label.querySelector('[data-group-action="all"]');
+        if (all) {
+            all.disabled = disabled;
+            all.classList.toggle('is-active', allSelected);
+            all.textContent = allSelected ? '取消全选' : '全选';
+        }
+
+        const inv = label.querySelector('[data-group-action="invert"]');
+        if (inv) inv.disabled = disabled;
+    });
 }
 
 /// 多选批量测速：没有勾选任何模型时按钮不可用
@@ -553,39 +587,55 @@ function invertCandidates(type) {
     syncCandidateFooter(type);
 }
 
-/// 右列全选 / 取消全选（只作用于当前搜索结果）
-function toggleAllPool(type) {
-    if (isTypeLocked(type)) return;
+/// 当前渲染的某个分组的键（已应用搜索过滤）
+function poolGroupKeys(type, group) {
+    const groups = fastState.poolGroups[type];
+    return (groups && groups[group]) || [];
+}
 
-    const rows = poolRows(type);
-    const allSelected = rows.length > 0 && rows.every(row => fastState.poolSelected[type].has(row.dataset.key));
-    const next = !allSelected;
+/// 把某个分组内所有行（含因折叠未渲染的行）的勾选状态同步到 checkbox
+function applyGroupSelection(type, keys, selected) {
+    const keySet = new Set(keys);
+    poolRows(type).forEach(row => {
+        if (!keySet.has(row.dataset.key)) return;
+        const box = row.querySelector('.pool-select');
+        if (box) box.checked = selected;
+    });
+}
 
-    rows.forEach(row => {
-        const key = row.dataset.key;
+/// 分组内全选 / 取消全选（只作用于所在分组）
+function toggleGroupPool(type, group) {
+    if (isTypeLocked(type) || fastState.poolCollapsed[type][group]) return;
+
+    const keys = poolGroupKeys(type, group);
+    if (keys.length === 0) return;
+
+    const next = !keys.every(k => fastState.poolSelected[type].has(k));
+
+    keys.forEach(key => {
         if (next) fastState.poolSelected[type].add(key);
         else fastState.poolSelected[type].delete(key);
-
-        const box = row.querySelector('.pool-select');
-        if (box) box.checked = next;
     });
 
+    applyGroupSelection(type, keys, next);
     syncPoolFooter(type);
 }
 
-/// 右列反选（只作用于当前搜索结果）
-function invertPool(type) {
-    if (isTypeLocked(type)) return;
+/// 分组内反选（只作用于所在分组）
+function invertGroupPool(type, group) {
+    if (isTypeLocked(type) || fastState.poolCollapsed[type][group]) return;
 
+    const keys = poolGroupKeys(type, group);
+    keys.forEach(key => {
+        if (fastState.poolSelected[type].has(key)) fastState.poolSelected[type].delete(key);
+        else fastState.poolSelected[type].add(key);
+    });
+
+    const keySet = new Set(keys);
     poolRows(type).forEach(row => {
-        const key = row.dataset.key;
+        if (!keySet.has(row.dataset.key)) return;
         const box = row.querySelector('.pool-select');
-        const next = !(box ? box.checked : fastState.poolSelected[type].has(key));
-
-        if (next) fastState.poolSelected[type].add(key);
-        else fastState.poolSelected[type].delete(key);
-
-        if (box) box.checked = next;
+        if (box) box.checked = fastState.poolSelected[type].has(row.dataset.key);
     });
 
     syncPoolFooter(type);

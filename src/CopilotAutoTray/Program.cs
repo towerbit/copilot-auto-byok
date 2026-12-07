@@ -20,7 +20,10 @@ namespace copilot_auto_tray
             _mutex = new Mutex(true, "Global\\CopilotAutoTray_SingleInstance", out createdNew);
             if (!createdNew)
             {
-                CopilotTrayApp.OpenBrowser();
+                // 首个实例可能仍在启动服务，等它就绪再开窗口，避免打开错误页；
+                // 已有窗口时只会把它聚焦到前台
+                CopilotTrayApp.WaitForServerReady(20);
+                CopilotTrayApp.OpenBrowser(false);
                 Application.Exit();
                 return;
             }

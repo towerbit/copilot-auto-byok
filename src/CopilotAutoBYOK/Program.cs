@@ -116,7 +116,20 @@ app.UseCors();
 // BASIC 鉴权需放在静态文件之前，才能保护页面；本机请求会自动跳过
 app.UseMiddleware<BasicAuthMiddleware>();
 app.UseDefaultFiles();
-app.UseStaticFiles();
+// 单机工具，用协商缓存即可：index.html 禁止存储，避免升级后界面/JS 还是旧的；
+// 其余静态资源给 no-cache，浏览器每次用 ETag 校验（命中即 304，开销很小）。
+var staticFileOptions = new StaticFileOptions
+{
+    OnPrepareResponse = ctx =>
+    {
+        var name = ctx.File.Name;
+        ctx.Context.Response.Headers["Cache-Control"] =
+            name.EndsWith(".html", StringComparison.OrdinalIgnoreCase)
+                ? "no-store, no-cache, must-revalidate"
+                : "no-cache";
+    }
+};
+app.UseStaticFiles(staticFileOptions);
 
 app.UseSwagger();
 app.UseSwaggerUI(options =>
@@ -134,7 +147,7 @@ app.UseRouting();
 app.MapControllers();
 
 // Fallback to index.html for SPA
-app.MapFallbackToFile("/index.html");
+app.MapFallbackToFile("/index.html", staticFileOptions);
 
 app.Run();
 

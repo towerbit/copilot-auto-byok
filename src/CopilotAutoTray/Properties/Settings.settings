@@ -3,7 +3,7 @@
   <Profiles />
   <Settings>
     <Setting Name="cmd" Type="System.String" Scope="Application">
-      <Value Profile="(Default)">C:\Users\liutao\source\repos\copilot-auto-byok\src\CopilotAutoBYOK\bin\Release\net10.0\publish-winx64\copilot-auto-byok.exe</Value>
+      <Value Profile="(Default)">AutoCopilotBYOK\copilot-auto-byok.exe</Value>
     </Setting>
     <Setting Name="urls" Type="System.String" Scope="Application">
       <Value Profile="(Default)">http://127.0.0.1:15959</Value>

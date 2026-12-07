@@ -1,5 +1,4 @@
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 // 有关程序集的一般信息由以下
@@ -22,6 +21,8 @@ using System.Runtime.InteropServices;
 // 如果此项目向 COM 公开，则下列 GUID 用于类型库的 ID
 [assembly: Guid("5a2c4f8e-1234-5678-9abc-def012345678")]
 
+// netfx462 和 net8/10 的版本号都在这里控制，不要在 csproj 中重复设置
+// <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
 // 程序集的版本信息由下列四个值组成:
 //
 //      主版本
@@ -29,5 +30,5 @@ using System.Runtime.InteropServices;
 //      生成号
 //      修订号
 //
-[assembly: AssemblyVersion("1.0.0911.0")]
-[assembly: AssemblyFileVersion("1.0.0911.0")]
+[assembly: AssemblyVersion("1.0.1207.0")]
+[assembly: AssemblyFileVersion("1.0.1207.0")]
