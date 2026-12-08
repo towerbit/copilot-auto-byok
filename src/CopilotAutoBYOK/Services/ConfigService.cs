@@ -382,20 +382,57 @@ public class ConfigService : IConfigService
     };
 
     // ===== Environment Variables =====
-    private static void ApplyByokEnvToUser(ByokEnvConfig config)
+
+    /// <summary>
+    /// 把 BYOK 配置导出成 COPILOT_* 环境变量，供本机其它工具（如 Copilot CLI）读取。
+    /// </summary>
+    /// <remarks>
+    /// 作用域按平台区分：
+    /// <list type="bullet">
+    /// <item>Windows：<see cref="EnvironmentVariableTarget.User"/>，即 HKCU 用户环境变量，
+    /// 新开的终端/进程都能读到。</item>
+    /// <item>Linux/macOS（含容器）：.NET 的 User 目标在 Unix 上直接抛
+    /// <see cref="PlatformNotSupportedException"/> —— 该平台没有“用户环境变量”这种存储。
+    /// 此时退化为 <see cref="EnvironmentVariableTarget.Process"/>：本进程及其派生的子进程可见，
+    /// 这是容器里唯一有意义的范围。</item>
+    /// </list>
+    /// 本方法是 <see cref="Task.Run(Action)"/> 的 fire-and-forget 目标，任何异常都会变成
+    /// 无人观察的任务异常（看不到、也没人处理），所以整体兜一层 catch 并落日志。
+    /// </remarks>
+    private void ApplyByokEnvToUser(ByokEnvConfig config)
     {
-        var target = EnvironmentVariableTarget.User;
-        SetUserEnv("COPILOT_PROVIDER_BASE_URL", config.ProviderBaseUrl, target);
-        SetUserEnv("COPILOT_PROVIDER_TYPE", config.ProviderType, target);
-        SetUserEnv("COPILOT_PROVIDER_API_KEY", config.ProviderApiKey, target);
-        SetUserEnv("COPILOT_PROVIDER_BEARER_TOKEN", config.ProviderBearerToken, target);
-        SetUserEnv("COPILOT_PROVIDER_WIRE_API", config.ProviderWireApi, target);
-        SetUserEnv("COPILOT_PROVIDER_AZURE_API_VERSION", config.ProviderAzureApiVersion, target);
-        SetUserEnv("COPILOT_MODEL", config.Model, target);
-        SetUserEnv("COPILOT_PROVIDER_MODEL_ID", config.ProviderModelId, target);
-        SetUserEnv("COPILOT_PROVIDER_WIRE_MODEL", config.ProviderWireModel, target);
-        SetUserEnv("COPILOT_PROVIDER_MAX_PROMPT_TOKENS", config.ProviderMaxPromptTokens?.ToString(), target);
-        SetUserEnv("COPILOT_PROVIDER_MAX_OUTPUT_TOKENS", config.ProviderMaxOutputTokens?.ToString(), target);
+        try
+        {
+            var isWindows = OperatingSystem.IsWindows();
+            var target = isWindows
+                ? EnvironmentVariableTarget.User
+                : EnvironmentVariableTarget.Process;
+
+            if (!isWindows)
+            {
+                // 只在保存/启动时各记一次，不刷屏；也能回答“为什么别的进程读不到这些变量”
+                _logger.LogInformation(
+                    "COPILOT_* env vars applied to process scope only: " +
+                    "user-scope env vars are Windows-only");
+            }
+
+            SetUserEnv("COPILOT_PROVIDER_BASE_URL", config.ProviderBaseUrl, target);
+            SetUserEnv("COPILOT_PROVIDER_TYPE", config.ProviderType, target);
+            SetUserEnv("COPILOT_PROVIDER_API_KEY", config.ProviderApiKey, target);
+            SetUserEnv("COPILOT_PROVIDER_BEARER_TOKEN", config.ProviderBearerToken, target);
+            SetUserEnv("COPILOT_PROVIDER_WIRE_API", config.ProviderWireApi, target);
+            SetUserEnv("COPILOT_PROVIDER_AZURE_API_VERSION", config.ProviderAzureApiVersion, target);
+            SetUserEnv("COPILOT_MODEL", config.Model, target);
+            SetUserEnv("COPILOT_PROVIDER_MODEL_ID", config.ProviderModelId, target);
+            SetUserEnv("COPILOT_PROVIDER_WIRE_MODEL", config.ProviderWireModel, target);
+            SetUserEnv("COPILOT_PROVIDER_MAX_PROMPT_TOKENS", config.ProviderMaxPromptTokens?.ToString(), target);
+            SetUserEnv("COPILOT_PROVIDER_MAX_OUTPUT_TOKENS", config.ProviderMaxOutputTokens?.ToString(), target);
+        }
+        catch (Exception ex)
+        {
+            // 不能让它逃出后台任务：无人观察的异常既看不到也不会被处理
+            _logger.LogError(ex, "Failed to apply COPILOT_* environment variables");
+        }
     }
 
     private static void SetUserEnv(string name, string? value, EnvironmentVariableTarget target)
@@ -410,6 +447,14 @@ public class ConfigService : IConfigService
         catch (SecurityException)
         {
             // Insufficient privileges — silently skip
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // 注册表被策略锁定时 Windows 抛的是这个，同样跳过
+        }
+        catch (PlatformNotSupportedException)
+        {
+            // 平台不支持该作用域（理论上已被 ApplyByokEnvToUser 的降级挡掉，兜底防止未来平台差异）
         }
     }
 }

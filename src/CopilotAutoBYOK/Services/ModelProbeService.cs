@@ -46,6 +46,8 @@ public class ModelProbeService : IModelProbeService, IHostedService, IDisposable
     private CancellationTokenSource? _cts;
     private CancellationTokenSource? _recoveryLoopCts;
     private Task? _recoveryLoopTask;
+    // 在飞的测速轮：原先只 _ = Task.Run(...) 丢掉了引用，关闭时无从等待
+    private Task? _roundTask;
 
     public ModelProbeService(
         IPoolService poolService,
@@ -146,7 +148,8 @@ public class ModelProbeService : IModelProbeService, IHostedService, IDisposable
         _cts = cts;
         _running = true;
 
-        _ = Task.Run(() => RunAsync(targets, cts));
+        // 保留 Task 引用，StopAsync/Dispose 才能等这一轮真正退出
+        _roundTask = Task.Run(() => RunAsync(targets, cts));
 
         _logger.LogInformation("Probe round started: type={Type}, targets={Count}", type ?? "all", targets.Count);
         return new ProbeStartResult { Started = true, Total = targets.Count };
@@ -598,6 +601,7 @@ public class ModelProbeService : IModelProbeService, IHostedService, IDisposable
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        // ① 先停恢复探测循环：它停了之后不会再有新一轮测速被它拉起来
         _recoveryLoopCts?.Cancel();
 
         if (_recoveryLoopTask != null)
@@ -609,6 +613,33 @@ public class ModelProbeService : IModelProbeService, IHostedService, IDisposable
             catch
             {
                 // 关闭超时/取消都忽略
+            }
+        }
+
+        // ② 再取消并等待在飞的测速轮。这一步不能省：
+        //    这一轮持有 _mutex，并在 finally 里调用 _mutex.Release() 和 cts.Dispose()。
+        //    如果不等它，宿主接着 Dispose 掉 _mutex，Release() 就会抛
+        //    ObjectDisposedException 逃到线程池 → FailFast（SIGABRT，产 core）。
+        var cts = _cts;
+        try
+        {
+            cts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // 本轮刚好结束，忽略
+        }
+
+        var roundTask = _roundTask;
+        if (roundTask != null)
+        {
+            try
+            {
+                await roundTask.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+            }
+            catch
+            {
+                // 关闭超时/取消都忽略，不阻塞停机
             }
         }
     }
@@ -660,9 +691,39 @@ public class ModelProbeService : IModelProbeService, IHostedService, IDisposable
 
     public void Dispose()
     {
+        // 顺序很关键：先取消、再等在飞的任务退出，最后才释放它们还要用的对象。
+        // 反过来的话（原先就是先 Dispose 再没人等），收尾里的 Release()/Token 访问
+        // 会抛 ObjectDisposedException，从线程池逃出去就是 FailFast。
         _recoveryLoopCts?.Cancel();
+        try
+        {
+            _cts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // 本轮刚好结束，忽略
+        }
+
+        WaitQuietly(_recoveryLoopTask, TimeSpan.FromSeconds(2));
+        WaitQuietly(_roundTask, TimeSpan.FromSeconds(10));
+
         _recoveryLoopCts?.Dispose();
         _mutex.Dispose();
         GC.SuppressFinalize(this);
+    }
+
+    private static void WaitQuietly(Task? task, TimeSpan timeout)
+    {
+        if (task == null)
+            return;
+
+        try
+        {
+            task.Wait(timeout);
+        }
+        catch
+        {
+            // 关闭期的超时/异常一律不再抛出
+        }
     }
 }
