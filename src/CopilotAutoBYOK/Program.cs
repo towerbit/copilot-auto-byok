@@ -17,6 +17,24 @@ builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>
 {
+    // OpenAPI 3 规定 header 参数名为 Authorization 的定义必须被忽略（Swagger UI 不会发送），
+    // 因此鉴权必须通过 securitySchemes 暴露，让 Authorize 对话框自动生成请求头。
+    options.AddSecurityDefinition("BearerAuth", new OpenApiSecurityScheme
+    {
+        Type = SecuritySchemeType.Http,
+        Scheme = "bearer",
+        BearerFormat = "API Key",
+        Name = "Authorization",
+        In = ParameterLocation.Header,
+        Description = "本服务的 API Key。输入密钥本身即可，Swagger UI 会自动添加 Bearer 前缀。"
+    });
+    options.AddSecurityDefinition("ApiKeyAuth", new OpenApiSecurityScheme
+    {
+        Type = SecuritySchemeType.ApiKey,
+        Name = "x-api-key",
+        In = ParameterLocation.Header,
+        Description = "Anthropic 兼容方式：用 x-api-key 请求头传递同一个 API Key。"
+    });
     options.OperationFilter<HeaderParameterOperationFilter>();
 });
 // Configure the proxy HttpClient with automatic decompression so upstream
@@ -195,9 +213,28 @@ internal sealed class HeaderParameterOperationFilter : IOperationFilter
     {
         var path = context.ApiDescription.RelativePath ?? string.Empty;
 
-        if (path.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+        bool isChatCompletions = path.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase);
+        bool isResponses = path.EndsWith("/responses", StringComparison.OrdinalIgnoreCase);
+        bool isMessages = path.EndsWith("/messages", StringComparison.OrdinalIgnoreCase);
+        if (!isChatCompletions && !isResponses && !isMessages) return;
+
+        // 删除保留的头参数：即使填写了值，Swagger UI / OpenAPI 校验器也不会发送它
+        if (operation.Parameters != null)
         {
-            AddHeaderParameter(operation, "Authorization", "Bearer token for the OpenAI-compatible API");
+            foreach (var parameter in operation.Parameters
+                .Where(p => p.In == ParameterLocation.Header &&
+                            string.Equals(p.Name, "Authorization", StringComparison.OrdinalIgnoreCase))
+                .ToList())
+            {
+                operation.Parameters.Remove(parameter);
+            }
+        }
+
+        AddSecurityRequirement(operation, context, "BearerAuth");
+        AddSecurityRequirement(operation, context, "ApiKeyAuth");
+
+        if (isChatCompletions)
+        {
             SetRequestBodyExample(operation, """
                 {
                   "model": "auto-copilot",
@@ -212,13 +249,12 @@ internal sealed class HeaderParameterOperationFilter : IOperationFilter
                 """);
         }
 
-        if (path.EndsWith("/responses", StringComparison.OrdinalIgnoreCase))
+        if (isResponses)
         {
-            AddHeaderParameter(operation, "Authorization", "Bearer token for the OpenAI-compatible API");
             SetRequestBodyExample(operation, """
                 {
                     "model": "auto-copilot",
-                    "instructions": "You are an AI assistant developed by OpenAI. Today is date: 2026-08-05. Your knowledge cutoff date is December 2025.",
+                    "instructions": $"You are an AI assistant. Today is date: {DateTime.Today:yyyy-MM-dd}.",
                     "input": "who are you?",
                     "max_output_tokens": 1024,
                     "stream": false,
@@ -229,9 +265,9 @@ internal sealed class HeaderParameterOperationFilter : IOperationFilter
                 """);
         }
 
-        if (path.EndsWith("/messages", StringComparison.OrdinalIgnoreCase))
+        if (isMessages)
         {
-            AddHeaderParameter(operation, "x-api-key", "API key for the Anthropic-compatible API");
+            AddHeaderParameter(operation, "x-api-key", "本服务的 API Key（也可点击 Authorize 用 Bearer 方式填写）");
             SetRequestBodyExample(operation, """
                 {
                   "model": "auto-copilot",
@@ -261,6 +297,16 @@ internal sealed class HeaderParameterOperationFilter : IOperationFilter
             concreteMediaType.Schema = new OpenApiSchema { Type = JsonSchemaType.Object };
             concreteMediaType.Example = JsonNode.Parse(json);
         }
+    }
+
+    private static void AddSecurityRequirement(OpenApiOperation operation, OperationFilterContext context, string schemeId)
+    {
+        operation.Security ??= new List<OpenApiSecurityRequirement>();
+
+        var reference = new OpenApiSecuritySchemeReference(schemeId, context.Document, null);
+        var requirement = new OpenApiSecurityRequirement();
+        requirement[reference] = new List<string>();
+        operation.Security.Add(requirement);
     }
 
     private static void AddHeaderParameter(OpenApiOperation operation, string name, string description)

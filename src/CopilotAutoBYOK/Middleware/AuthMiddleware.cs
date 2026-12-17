@@ -49,16 +49,27 @@ public class AuthMiddleware
             return;
         }
 
+        // Swagger UI 的 Authorize 会发送 "Bearer <key>"；Anthropic 兼容客户端发送 "x-api-key"。
+        // 也兼容直接把密钥填进 Authorization 头（不带 Bearer 前缀）的情况。
         var authHeader = context.Request.Headers.Authorization.ToString();
-        if (!authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        var providedKey = authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+            ? authHeader["Bearer ".Length..].Trim()
+            : authHeader.Trim();
+
+        if (string.IsNullOrEmpty(providedKey) &&
+            context.Request.Headers.TryGetValue("x-api-key", out var apiKeyHeader))
+        {
+            providedKey = apiKeyHeader.ToString().Trim();
+        }
+
+        if (string.IsNullOrEmpty(providedKey))
         {
             context.Response.StatusCode = 401;
             context.Response.ContentType = "application/json";
-            await context.Response.WriteAsync("{\"error\":{\"message\":\"Missing or invalid API key. Use Authorization: Bearer <key>\",\"type\":\"auth_error\"}}");
+            await context.Response.WriteAsync("{\"error\":{\"message\":\"Missing API key. Use Authorization: Bearer <key> or x-api-key: <key>\",\"type\":\"auth_error\"}}");
             return;
         }
 
-        var providedKey = authHeader["Bearer ".Length..].Trim();
         var isValid = apiKeys.Contains(providedKey);
 
         if (!isValid)

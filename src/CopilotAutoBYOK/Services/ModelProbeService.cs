@@ -20,7 +20,9 @@ public class ModelProbeService : IModelProbeService, IHostedService, IDisposable
     private const int MaxConcurrency = 8;
     private const int MaxConcurrencyPerProvider = 2;
     private const int ProbeTimeoutSeconds = 30;
-    private const int MaxOutputTokens = 64;
+    // 探测让模型做简短自我介绍，输出通常几十到上百 token，
+    // 既满足 TPS 采样下限（16 token），也保证 content 非空；512 足够且成本可控。
+    private const int MaxOutputTokens = 512;
 
     /// <summary>恢复探测的扫描间隔：只查内存，命中才真正发请求。</summary>
     private static readonly TimeSpan RecoveryScanInterval = TimeSpan.FromSeconds(10);
@@ -357,7 +359,7 @@ public class ModelProbeService : IModelProbeService, IHostedService, IDisposable
                 return new ProbeAttempt(ClassifyFailure(status, errorBody), errorBody);
             }
 
-            var (ttft, tps, hasContent) = await ReadStreamMetricsAsync(response, isAnthropic, stopwatch, ct);
+            var (ttft, tps, hasContent, streamError) = await ReadStreamMetricsAsync(response, isAnthropic, stopwatch, ct);
 
             if (!hasContent)
             {
@@ -366,7 +368,7 @@ public class ModelProbeService : IModelProbeService, IHostedService, IDisposable
                     Status = "error",
                     HttpStatus = status,
                     KeepPreviousMetrics = false,
-                    LastError = "流中没有内容块（可能是 200 + 空响应或流内错误）"
+                    LastError = streamError ?? "流中没有内容块（可能是 200 + 空响应或流内错误）"
                 }, null);
             }
 
@@ -404,7 +406,7 @@ public class ModelProbeService : IModelProbeService, IHostedService, IDisposable
     /// 逐行读取 SSE，返回 (TTFT, TPS, 是否有内容)。
     /// TTFT 取首个非空内容块，不能用首字节——很多网关会先发 role/注释行。
     /// </summary>
-    private static async Task<(int? ttft, double? tps, bool hasContent)> ReadStreamMetricsAsync(
+    private static async Task<(int? ttft, double? tps, bool hasContent, string? streamError)> ReadStreamMetricsAsync(
         HttpResponseMessage response,
         bool isAnthropic,
         Stopwatch stopwatch,
@@ -417,6 +419,7 @@ public class ModelProbeService : IModelProbeService, IHostedService, IDisposable
         long lastContentAt = -1;
         var contentChunks = 0;
         int? usageTokens = null;
+        string? streamError = null;
 
         while (true)
         {
@@ -443,6 +446,13 @@ public class ModelProbeService : IModelProbeService, IHostedService, IDisposable
                 using var doc = JsonDocument.Parse(data);
                 var root = doc.RootElement;
 
+                // 中转常在 200 响应里塞 error 事件，必须当成失败，不能笼统报"没有内容块"
+                if (TryGetStreamError(root, out var errorMessage))
+                {
+                    streamError = errorMessage;
+                    break;
+                }
+
                 if (ContainsContent(root, isAnthropic))
                 {
                     var now = stopwatch.ElapsedMilliseconds;
@@ -465,8 +475,11 @@ public class ModelProbeService : IModelProbeService, IHostedService, IDisposable
             }
         }
 
+        if (streamError != null)
+            return (null, null, false, streamError);
+
         if (firstContentAt < 0)
-            return (null, null, false);
+            return (null, null, false, null);
 
         // 没有 usage 时用内容块数量粗略估算（少数中转不返回 usage）
         var tokens = usageTokens ?? contentChunks;
@@ -474,26 +487,29 @@ public class ModelProbeService : IModelProbeService, IHostedService, IDisposable
         if (tokens >= MinTokensForTps && lastContentAt > firstContentAt)
             tps = Math.Round(tokens / ((lastContentAt - firstContentAt) / 1000.0), 2);
 
-        return ((int)firstContentAt, tps, true);
+        return ((int)firstContentAt, tps, true, null);
     }
 
     private static bool ContainsContent(JsonElement root, bool isAnthropic)
     {
         if (isAnthropic)
         {
-            // {"type":"content_block_delta","delta":{"type":"text_delta","text":"..."}}
+            // content_block_delta 的 text_delta 和 thinking_delta 都算有效输出
             if (!root.TryGetProperty("type", out var type) || type.GetString() != "content_block_delta")
                 return false;
 
             if (!root.TryGetProperty("delta", out var delta) || delta.ValueKind != JsonValueKind.Object)
                 return false;
 
-            if (delta.TryGetProperty("type", out var deltaType) && deltaType.GetString() != "text_delta")
+            var deltaType = delta.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String
+                ? t.GetString()
+                : null;
+            if (deltaType == "thinking_delta")
+                return HasNonEmptyString(delta, "thinking");
+            if (deltaType != null && deltaType != "text_delta")
                 return false;
 
-            return delta.TryGetProperty("text", out var text) &&
-                   text.ValueKind == JsonValueKind.String &&
-                   !string.IsNullOrEmpty(text.GetString());
+            return HasNonEmptyString(delta, "text");
         }
 
         if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array)
@@ -503,15 +519,54 @@ public class ModelProbeService : IModelProbeService, IHostedService, IDisposable
         {
             if (choice.TryGetProperty("delta", out var delta) &&
                 delta.ValueKind == JsonValueKind.Object &&
-                delta.TryGetProperty("content", out var content) &&
-                content.ValueKind == JsonValueKind.String &&
-                !string.IsNullOrEmpty(content.GetString()))
+                (HasNonEmptyString(delta, "content") ||
+                 HasNonEmptyString(delta, "reasoning_content") ||
+                 HasNonEmptyString(delta, "reasoning")))
             {
                 return true;
             }
         }
 
         return false;
+    }
+
+    private static bool HasNonEmptyString(JsonElement obj, string propertyName)
+    {
+        return obj.TryGetProperty(propertyName, out var value) &&
+               value.ValueKind == JsonValueKind.String &&
+               !string.IsNullOrEmpty(value.GetString());
+    }
+
+    private static bool TryGetStreamError(JsonElement root, out string? message)
+    {
+        message = null;
+
+        if (root.TryGetProperty("error", out var error) && error.ValueKind != JsonValueKind.Null)
+            message = ReadErrorMessage(error) ?? "上游流内错误";
+
+        if (message == null &&
+            root.TryGetProperty("type", out var type) &&
+            type.ValueKind == JsonValueKind.String &&
+            type.GetString() == "error")
+        {
+            message = root.TryGetProperty("error", out var nested) ? ReadErrorMessage(nested) : null;
+            message ??= "上游流内 error 事件";
+        }
+
+        return message != null;
+    }
+
+    private static string? ReadErrorMessage(JsonElement error)
+    {
+        if (error.ValueKind == JsonValueKind.String)
+            return error.GetString();
+
+        if (error.ValueKind == JsonValueKind.Object &&
+            error.TryGetProperty("message", out var message) &&
+            message.ValueKind == JsonValueKind.String)
+            return message.GetString();
+
+        return null;
     }
 
     private static string BuildProbeBody(string model, bool isAnthropic, bool includeStreamOptions)
@@ -521,9 +576,9 @@ public class ModelProbeService : IModelProbeService, IHostedService, IDisposable
             ["model"] = model,
             ["messages"] = new object[]
             {
-                new Dictionary<string, object> { ["role"] = "user", ["content"] = "ping" }
+                new Dictionary<string, object> { ["role"] = "user", ["content"] = "introduce yourself" }
             },
-            // Anthropic 的 max_tokens 必填；两边都给 64，够采样又不贵
+            // Anthropic 的 max_tokens 必填；推理模型需要足够预算才能给出可判定的输出
             ["max_tokens"] = MaxOutputTokens,
             ["stream"] = true
         };

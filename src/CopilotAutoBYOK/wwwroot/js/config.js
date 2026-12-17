@@ -614,19 +614,22 @@ async function deleteProvider(id) {
 
 // ===== AutoCopilot =====
 function buildAutoCopilotOptions(type) {
-    const filteredProviders = providers.filter(p => p.type === type);
-    let options = `<option value="">-- 选择${type === 'openai' ? ' OpenAI ' : ' Anthropic '}模型 --</option>`;
-
-    for (const p of filteredProviders) {
+    const entries = [];
+    for (const p of providers.filter(p => p.type === type)) {
         const visibleSet = new Set(p.visibleModels || p.models || []);
         for (const m of p.models || []) {
             if (!visibleSet.has(m)) continue;
-            const qualifiedModel = `${p.name},${m}`;
-            const selected = type === 'openai'
-                ? (autocopilot.openAICurrentModel === qualifiedModel && autocopilot.openAICurrentProviderId === p.id)
-                : (autocopilot.anthropicCurrentModel === qualifiedModel && autocopilot.anthropicCurrentProviderId === p.id);
-            options += `<option value="${escapeHtml(qualifiedModel)}" data-provider="${p.id}" ${selected ? 'selected' : ''}>${escapeHtml(qualifiedModel)}</option>`;
+            entries.push({ qualified: `${p.name},${m}`, providerId: p.id });
         }
+    }
+    entries.sort((a, b) => a.qualified.localeCompare(b.qualified));
+
+    let options = `<option value="">-- 选择${type === 'openai' ? ' OpenAI ' : ' Anthropic '}模型 --</option>`;
+    for (const { qualified, providerId } of entries) {
+        const selected = type === 'openai'
+            ? (autocopilot.openAICurrentModel === qualified && autocopilot.openAICurrentProviderId === providerId)
+            : (autocopilot.anthropicCurrentModel === qualified && autocopilot.anthropicCurrentProviderId === providerId);
+        options += `<option value="${escapeHtml(qualified)}" data-provider="${providerId}" ${selected ? 'selected' : ''}>${escapeHtml(qualified)}</option>`;
     }
 
     return options;
