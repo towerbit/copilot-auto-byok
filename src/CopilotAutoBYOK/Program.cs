@@ -94,6 +94,9 @@ builder.Services.AddScoped<IProxyService, ProxyService>();
 builder.Services.AddSingleton<IPoolService, PoolService>();
 builder.Services.AddSingleton<IModelRanker, ModelRanker>();
 builder.Services.AddSingleton<IModelResolver, ModelResolver>();
+builder.Services.AddSingleton<IModelCatalogService, ModelCatalogService>();
+builder.Services.AddSingleton<IRequestLogCache, RequestLogCache>();
+builder.Services.AddScoped<IModelInfoService, ModelInfoService>();
 // 同一个实例既作为 IModelProbeService 使用，也作为后台"冷却到期恢复探测"的 HostedService。
 builder.Services.AddSingleton<ModelProbeService>();
 builder.Services.AddSingleton<IModelProbeService>(sp => sp.GetRequiredService<ModelProbeService>());
@@ -127,6 +130,10 @@ if (File.Exists(configPath))
 // 老库升级：EnsureCreated 只在数据库不存在时建表，新增的候选池表必须靠原生 DDL 补齐。
 // 解析 IPoolService 会顺带触发 ConfigService 的 EnsureCreated，顺序有保证。
 app.Services.GetRequiredService<IPoolService>().EnsureSchema();
+// 老库补表：模型元数据缓存表
+app.Services.GetRequiredService<IModelCatalogService>().EnsureSchema();
+// 老库补列：request_metrics.RequestId，用于关联内存中的请求/响应正文
+app.Services.GetRequiredService<MetricsService>().EnsureSchema();
 
 // Configure HTTP pipeline
 app.UseMiddleware<copilot_auto_byok.Middleware.GlobalExceptionMiddleware>();

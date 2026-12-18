@@ -38,6 +38,25 @@ public class MetricsService : IMetricsService, IHostedService, IDisposable
         await _metricsChannel.Writer.WriteAsync(metrics).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// 老库补列：EnsureCreated 不会给已存在的 request_metrics 表补 RequestId 列。
+    /// 老记录该列为空字符串，日志页不会给它们显示详情图标。
+    /// </summary>
+    public void EnsureSchema()
+    {
+        using var context = _contextFactory.CreateDbContext();
+        var columns = context.Database
+            .SqlQueryRaw<string>("SELECT name AS Value FROM pragma_table_info('request_metrics')")
+            .ToList();
+
+        if (!columns.Any(c => string.Equals(c, "request_id", StringComparison.OrdinalIgnoreCase)))
+        {
+            context.Database.ExecuteSqlRaw(
+                "ALTER TABLE \"request_metrics\" ADD COLUMN \"request_id\" TEXT NOT NULL DEFAULT ''");
+            _logger.LogInformation("Added request_id column to request_metrics");
+        }
+    }
+
     private async Task ProcessMetricsAsync(CancellationToken cancellationToken)
     {
         var batch = new List<RequestMetrics>();
@@ -110,6 +129,7 @@ public class MetricsService : IMetricsService, IHostedService, IDisposable
             {
                 context.RequestMetrics.Add(new RequestMetricsEntity
                 {
+                    RequestId = metrics.RequestId,
                     Timestamp = metrics.Timestamp,
                     RequestedModel = metrics.RequestedModel,
                     ActualModel = metrics.ActualModel,
@@ -465,6 +485,7 @@ public class MetricsService : IMetricsService, IHostedService, IDisposable
     private static RequestMetrics MapToModel(RequestMetricsEntity e) => new()
     {
         Id = e.Id,
+        RequestId = e.RequestId,
         Timestamp = e.Timestamp,
         RequestedModel = e.RequestedModel,
         ActualModel = e.ActualModel,

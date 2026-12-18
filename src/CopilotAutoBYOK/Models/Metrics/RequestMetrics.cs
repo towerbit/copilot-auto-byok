@@ -3,6 +3,10 @@ namespace copilot_auto_byok.Models.Metrics;
 public class RequestMetrics
 {
     public int Id { get; set; }
+
+    /// <summary>与内存请求正文缓存关联的 ID；旧记录可能为空。</summary>
+    public string RequestId { get; set; } = "";
+
     public DateTime Timestamp { get; set; }
     
     // Request info
@@ -32,4 +36,7 @@ public class RequestMetrics
     
     // Cost
     public double EstimatedCost { get; set; }
+
+    /// <summary>仅用于接口返回：该条记录在内存详情缓存中是否仍可查看。</summary>
+    public bool HasCachedBody { get; set; }
 }

@@ -335,7 +335,15 @@ async function loadRequestLog(page = 1) {
                     <td>${r.latencyMs}ms</td>
                     <td>${r.tokensPerSecond}</td>
                     <!--<td>$${r.estimatedCost?.toFixed(4) || '0'}</td>-->
-                    <td><span class="status-badge ${r.isSuccess ? 'success' : 'error'}">${r.isSuccess ? '✓' : '✗'}</span></td>
+                    <td class="log-status-cell">
+                        <span class="status-badge ${r.isSuccess ? 'success' : 'error'}">${r.isSuccess ? '✓' : '✗'}</span>
+                        ${page === 1 && r.hasCachedBody && r.requestId ? `
+                            <button type="button" class="log-detail-btn" title="查看请求/响应详情" onclick="showRequestDetail('${escapeHtml(r.requestId)}')">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>
+                                </svg>
+                            </button>` : ''}
+                    </td>
                 </tr>
             `).join('');
         }
@@ -464,6 +472,429 @@ function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;
     return div.innerHTML;
+}
+
+const LOG_DETAIL_PRETTY_LIMIT = 300 * 1024;
+let logDetailState = null;
+
+async function showRequestDetail(id) {
+    if (!id) return;
+
+    try {
+        const response = await fetch(`/api/metrics/requests/${encodeURIComponent(id)}/body`);
+        const data = await response.json().catch(() => null);
+        if (!response.ok) {
+            throw new Error(data?.error || `读取请求详情失败 (HTTP ${response.status})`);
+        }
+        openLogDetailDialog(data);
+    } catch (err) {
+        showToast(err.message || '读取请求详情失败', 'error');
+    }
+}
+
+function openLogDetailDialog(data) {
+    const existing = document.querySelector('.log-detail-overlay');
+    if (existing) existing.remove();
+
+    logDetailState = {
+        data,
+        tab: 'request',
+        pretty: true,
+        overlay: null,
+        currentText: ''
+    };
+
+    const overlay = document.createElement('div');
+    overlay.className = 'dialog-overlay log-detail-overlay';
+    overlay.innerHTML = `
+        <div class="dialog dialog-log">
+            <div class="dialog-header">
+                <h3>请求 / 响应详情</h3>
+                <button class="dialog-close" onclick="closeLogDetail()">✕</button>
+            </div>
+            <div class="dialog-body log-detail-body">
+                <div class="log-detail-meta" id="logDetailMeta"></div>
+                <div class="log-detail-toolbar">
+                    <div class="log-detail-tabs">
+                        <button type="button" class="log-detail-tab" data-tab="request" onclick="switchLogDetailTab('request')">请求</button>
+                        <button type="button" class="log-detail-tab" data-tab="response" onclick="switchLogDetailTab('response')">响应</button>
+                    </div>
+                    <div class="log-detail-actions">
+                        <button type="button" class="btn btn-secondary btn-sm" id="logDetailFormatBtn" onclick="toggleLogDetailFormat()"></button>
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="copyLogDetail()">复制</button>
+                    </div>
+                </div>
+                <div class="log-detail-note" id="logDetailNote" hidden></div>
+                <div class="log-detail-warning" id="logDetailWarning" hidden></div>
+                <pre class="log-detail-content" id="logDetailContent"></pre>
+            </div>
+        </div>
+    `;
+
+    overlay.addEventListener('click', (e) => {
+        if (e.target === overlay) closeLogDetail();
+    });
+
+    document.body.appendChild(overlay);
+    logDetailState.overlay = overlay;
+
+    const metaEl = overlay.querySelector('#logDetailMeta');
+    const metaParts = [];
+    if (data.timestamp) {
+        metaParts.push(`<span>时间：${escapeHtml(formatLocalDateTime(data.timestamp))}</span>`);
+    }
+    metaParts.push(`<span>状态：${escapeHtml(String(data.statusCode ?? ''))} ${data.isSuccess ? '✓' : '✗'}</span>`);
+    metaParts.push(`<span>类型：${data.isStreaming ? '流式' : '非流式'}</span>`);
+    metaEl.innerHTML = metaParts.join('');
+
+    renderLogDetail();
+}
+
+function closeLogDetail() {
+    if (logDetailState?.overlay) {
+        logDetailState.overlay.remove();
+    }
+    logDetailState = null;
+}
+
+function switchLogDetailTab(tab) {
+    if (!logDetailState) return;
+    logDetailState.tab = tab;
+    renderLogDetail();
+}
+
+function toggleLogDetailFormat() {
+    if (!logDetailState) return;
+    logDetailState.pretty = !logDetailState.pretty;
+    renderLogDetail();
+}
+
+function renderLogDetail() {
+    if (!logDetailState?.overlay) return;
+
+    const { data, tab, pretty, overlay } = logDetailState;
+
+    overlay.querySelectorAll('.log-detail-tab').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.tab === tab);
+    });
+
+    const isRequest = tab === 'request';
+    const raw = isRequest ? (data.request || '') : (data.response || '');
+    const truncated = isRequest ? !!data.requestTruncated : !!data.responseTruncated;
+    const isSseResponse = !isRequest && (!!data.isStreaming || looksLikeSse(raw));
+
+    const warningEl = overlay.querySelector('#logDetailWarning');
+    warningEl.hidden = !truncated;
+    warningEl.textContent = truncated ? '内容超过 1MB，仅保留并显示前 1MB。' : '';
+
+    const formatted = formatLogBody(raw, {
+        pretty,
+        isStreaming: !isRequest && !!data.isStreaming
+    });
+
+    overlay.querySelector('#logDetailContent').textContent = formatted.text;
+    logDetailState.currentText = formatted.text;
+
+    const noteEl = overlay.querySelector('#logDetailNote');
+    if (isSseResponse && pretty) {
+        noteEl.hidden = false;
+        noteEl.textContent = formatted.synthesized
+            ? '已将 SSE 事件流合并为最终响应内容；“查看原始 SSE”可查看逐条原始事件。'
+            : '未能从 SSE 中识别可合并的文本，当前显示原始事件流。';
+    } else if (isSseResponse && !pretty) {
+        noteEl.hidden = false;
+        noteEl.textContent = '当前显示原始 SSE 事件流。';
+    } else {
+        noteEl.hidden = true;
+        noteEl.textContent = '';
+    }
+
+    const formatBtn = overlay.querySelector('#logDetailFormatBtn');
+    if (isSseResponse) {
+        formatBtn.textContent = pretty ? '查看原始 SSE' : '显示合成内容';
+        formatBtn.title = pretty ? '显示逐条原始 SSE 事件' : '把 SSE 片段合并为最终响应内容';
+    } else {
+        formatBtn.textContent = pretty ? '查看原始' : '格式化显示';
+        formatBtn.title = pretty ? '显示未经格式化的原始内容' : '尝试美化 JSON';
+    }
+}
+
+function formatLogBody(raw, options) {
+    const text = raw == null ? '' : String(raw);
+    if (!text.trim()) return { text: '', synthesized: false };
+    if (!options.pretty) return { text, synthesized: false };
+
+    if (options.isStreaming || looksLikeSse(text)) {
+        const synthesized = synthesizeSseResponse(text);
+        if (synthesized) {
+            return {
+                text: formatSynthesizedResponse(synthesized),
+                synthesized: true
+            };
+        }
+    }
+
+    if (text.length > LOG_DETAIL_PRETTY_LIMIT) {
+        return { text: sanitizeLogDisplay(text), synthesized: false };
+    }
+
+    try {
+        const parsed = JSON.parse(text);
+        return {
+            text: sanitizeLogDisplay(JSON.stringify(parsed, null, 2)),
+            synthesized: false
+        };
+    } catch {
+        return { text: sanitizeLogDisplay(text), synthesized: false };
+    }
+}
+
+function looksLikeSse(text) {
+    return /^\s*data:/m.test(text);
+}
+
+/// 把 SSE 事件流合并成最终响应：支持 OpenAI chat.completions、Anthropic messages、
+/// OpenAI responses 三种流式格式，并聚合 content / reasoning / tool_calls / usage。
+function synthesizeSseResponse(raw) {
+    const events = [];
+    for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+
+        const payload = trimmed.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+
+        try {
+            events.push(JSON.parse(payload));
+        } catch {
+            // 单个事件不是完整 JSON，忽略；原始内容仍可在原始视图里看到
+        }
+    }
+
+    if (events.length === 0) return null;
+
+    const result = {
+        id: '',
+        model: '',
+        content: '',
+        reasoning: '',
+        toolCalls: [],
+        finishReason: '',
+        usage: null,
+        error: null
+    };
+
+    const toolMap = new Map();
+    const getTool = (key) => {
+        if (!toolMap.has(key)) {
+            toolMap.set(key, { id: '', type: 'function', name: '', arguments: '' });
+        }
+        return toolMap.get(key);
+    };
+    const mergeUsage = (usage) => {
+        if (!usage || typeof usage !== 'object') return;
+        result.usage = { ...(result.usage || {}), ...usage };
+    };
+
+    for (const ev of events) {
+        if (!ev || typeof ev !== 'object') continue;
+
+        if (ev.error) {
+            result.error = ev.error;
+            continue;
+        }
+
+        // OpenAI /v1/chat/completions 流式 chunk
+        if (Array.isArray(ev.choices)) {
+            if (ev.id) result.id = ev.id;
+            if (ev.model) result.model = ev.model;
+            if (ev.usage) mergeUsage(ev.usage);
+
+            for (const choice of ev.choices) {
+                if ((choice.index ?? 0) !== 0) continue;
+                if (choice.finish_reason) result.finishReason = choice.finish_reason;
+
+                const delta = choice.delta || choice.message;
+                if (!delta) continue;
+                appendOpenAiDelta(delta, result, getTool);
+            }
+            continue;
+        }
+
+        if (typeof ev.type !== 'string') continue;
+
+        // Anthropic Messages 流式事件
+        if (ev.type === 'message_start' && ev.message) {
+            result.id = ev.message.id || result.id;
+            result.model = ev.message.model || result.model;
+            mergeUsage(ev.message.usage);
+        } else if (ev.type === 'content_block_start' && ev.content_block) {
+            const block = ev.content_block;
+            if (block.type === 'text' && typeof block.text === 'string') {
+                result.content += block.text;
+            } else if (block.type === 'thinking' && typeof block.thinking === 'string') {
+                result.reasoning += block.thinking;
+            } else if (block.type === 'tool_use') {
+                const tool = getTool(`anthropic:${ev.index ?? 0}`);
+                tool.id = block.id || '';
+                tool.name = block.name || '';
+                if (block.input && typeof block.input === 'object' && Object.keys(block.input).length > 0) {
+                    tool.arguments = JSON.stringify(block.input);
+                }
+            }
+        } else if (ev.type === 'content_block_delta' && ev.delta) {
+            const delta = ev.delta;
+            if (delta.type === 'text_delta' && typeof delta.text === 'string') {
+                result.content += delta.text;
+            } else if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
+                result.reasoning += delta.thinking;
+            } else if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
+                getTool(`anthropic:${ev.index ?? 0}`).arguments += delta.partial_json;
+            }
+        } else if (ev.type === 'message_delta') {
+            if (ev.delta?.stop_reason) result.finishReason = ev.delta.stop_reason;
+            mergeUsage(ev.usage);
+        } else if (ev.type === 'error') {
+            result.error = ev.error || ev.message || 'stream error';
+        }
+        // OpenAI /v1/responses 流式事件
+        else if (ev.type === 'response.created' || ev.type === 'response.in_progress') {
+            if (ev.response) {
+                result.id = ev.response.id || result.id;
+                result.model = ev.response.model || result.model;
+            }
+        } else if (ev.type === 'response.output_text.delta') {
+            if (typeof ev.delta === 'string') result.content += ev.delta;
+        } else if (ev.type === 'response.reasoning_summary_text.delta' || ev.type === 'response.reasoning_text.delta') {
+            if (typeof ev.delta === 'string') result.reasoning += ev.delta;
+        } else if (ev.type === 'response.output_item.added' && ev.item) {
+            const item = ev.item;
+            if (item.type === 'function_call') {
+                const tool = getTool(`resp:${item.id || ev.output_index || 0}`);
+                tool.id = item.call_id || item.id || '';
+                tool.name = item.name || '';
+                if (typeof item.arguments === 'string') tool.arguments = item.arguments;
+            }
+        } else if (ev.type === 'response.function_call_arguments.delta') {
+            if (typeof ev.delta === 'string') {
+                const key = `resp:${ev.item_id || ev.call_id || ev.output_index || 0}`;
+                getTool(key).arguments += ev.delta;
+            }
+        } else if (ev.type === 'response.output_item.done' && ev.item?.type === 'function_call') {
+            const item = ev.item;
+            const tool = getTool(`resp:${item.id || item.call_id || ev.output_index || 0}`);
+            tool.id = item.call_id || item.id || tool.id;
+            tool.name = item.name || tool.name;
+            if (typeof item.arguments === 'string' && item.arguments) tool.arguments = item.arguments;
+        } else if (ev.type === 'response.completed' && ev.response) {
+            result.id = ev.response.id || result.id;
+            result.model = ev.response.model || result.model;
+            mergeUsage(ev.response.usage);
+            if (ev.response.status === 'failed' && ev.response.error) result.error = ev.response.error;
+        } else if (ev.type === 'response.failed' && ev.response) {
+            result.error = ev.response.error || 'response failed';
+        }
+    }
+
+    result.toolCalls = Array.from(toolMap.values())
+        .filter(t => t.name || t.arguments || t.id);
+
+    if (!result.content && !result.reasoning && result.toolCalls.length === 0 && !result.error) {
+        return null;
+    }
+
+    return result;
+}
+
+function appendOpenAiDelta(delta, result, getTool) {
+    if (typeof delta.content === 'string') {
+        result.content += delta.content;
+    } else if (Array.isArray(delta.content)) {
+        for (const part of delta.content) {
+            if (part?.type === 'text' && typeof part.text === 'string') result.content += part.text;
+        }
+    }
+
+    const reasoning = typeof delta.reasoning_content === 'string'
+        ? delta.reasoning_content
+        : typeof delta.reasoning === 'string'
+            ? delta.reasoning
+            : typeof delta.thinking === 'string' ? delta.thinking : '';
+    if (reasoning) result.reasoning += reasoning;
+
+    if (Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+            const tool = getTool(`openai:${tc.index ?? 0}`);
+            if (tc.id) tool.id = tc.id;
+            if (tc.type) tool.type = tc.type;
+            if (tc.function?.name) tool.name += tc.function.name;
+            if (typeof tc.function?.arguments === 'string') tool.arguments += tc.function.arguments;
+        }
+    }
+}
+
+function formatSynthesizedResponse(synth) {
+    const lines = [];
+    if (synth.id) lines.push(`id: ${synth.id}`);
+    if (synth.model) lines.push(`model: ${synth.model}`);
+    if (synth.finishReason) lines.push(`finish_reason: ${synth.finishReason}`);
+
+    if (synth.error) {
+        lines.push('', '--- 错误 ---');
+        lines.push(typeof synth.error === 'string' ? synth.error : JSON.stringify(synth.error, null, 2));
+    }
+    if (synth.reasoning) {
+        lines.push('', '--- 思考内容 ---', synth.reasoning);
+    }
+    if (synth.content) {
+        lines.push('', '--- 回复内容 ---', synth.content);
+    }
+    if (synth.toolCalls.length > 0) {
+        lines.push('', `--- 工具调用 (${synth.toolCalls.length}) ---`);
+        synth.toolCalls.forEach((tc, index) => {
+            lines.push(`${index + 1}. ${tc.name || '(未命名)'}${tc.id ? ` [${tc.id}]` : ''}`);
+            if (tc.arguments) {
+                try {
+                    lines.push(JSON.stringify(JSON.parse(tc.arguments), null, 2));
+                } catch {
+                    lines.push(tc.arguments);
+                }
+            }
+        });
+    }
+    if (synth.usage) {
+        lines.push('', '--- Usage ---', JSON.stringify(synth.usage, null, 2));
+    }
+
+    return sanitizeLogDisplay(lines.join('\n').trim());
+}
+
+function sanitizeLogDisplay(text) {
+    return String(text).replace(
+        /(data:[^;,\s"']+;base64,)[A-Za-z0-9+/=]{200,}/g,
+        '$1<base64 内容已省略>'
+    );
+}
+
+async function copyLogDetail() {
+    const text = logDetailState?.currentText ?? '';
+    if (!text) {
+        showToast('没有可复制的内容', 'warning');
+        return;
+    }
+
+    try {
+        await navigator.clipboard.writeText(text);
+        showToast('已复制到剪贴板');
+    } catch {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        textarea.remove();
+        showToast('已复制到剪贴板');
+    }
 }
 
 // Add status badge styles dynamically

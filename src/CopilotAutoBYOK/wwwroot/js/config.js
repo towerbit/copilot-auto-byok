@@ -5,6 +5,7 @@ let providers = [];
 let autocopilot = null;
 let apiKeys = [];
 let byokEnv = null;
+let modelCatalog = [];
 
 // ===== Initialization =====
 document.addEventListener('DOMContentLoaded', () => {
@@ -25,12 +26,17 @@ async function loadConfigWithRetry(maxAttempts = 3) {
 
 async function loadConfig(silent = false) {
     try {
-        const [configRes, providersRes, autocopilotRes, keysRes, byokRes] = await Promise.all([
+        const catalogPromise = fetch(`${API_BASE}/model-catalog`)
+            .then(res => res.ok ? res.json() : [])
+            .catch(() => []);
+
+        const [configRes, providersRes, autocopilotRes, keysRes, byokRes, catalogData] = await Promise.all([
             fetch(`${API_BASE}/config`),
             fetch(`${API_BASE}/providers`),
             fetch(`${API_BASE}/autocopilot`),
             fetch(`${API_BASE}/keys`),
-            fetch(`${API_BASE}/byok`)
+            fetch(`${API_BASE}/byok`),
+            catalogPromise
         ]);
 
         config = await configRes.json();
@@ -38,6 +44,7 @@ async function loadConfig(silent = false) {
         autocopilot = await autocopilotRes.json();
         apiKeys = await keysRes.json();
         byokEnv = await byokRes.json();
+        modelCatalog = Array.isArray(catalogData) ? catalogData : [];
 
         renderProviders();
         renderAutoCopilot();
@@ -263,25 +270,31 @@ function showAddProviderDialog() {
                     </div>
                     <div class="form-group">
                         <label>&nbsp;</label>
-                        <div style="display:flex; align-items:center; gap:8px;">
+                        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                             <button class="btn btn-secondary" onclick="fetchModelsFromProvider(this)">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;display:inline;vertical-align:middle;margin-right:4px">
                                     <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
                                 </svg>
-                                获取模型列表
+                                获取模型
                             </button>
-                            <input type="checkbox" id="freeonly" style="margin-left:8px">
-                            <label for="freeonly" title="适用于 kilocode/openrouter 等">仅添加免费模型</label>
+                            <input type="checkbox" id="freeonly">
+                            <label for="freeonly" title="适用于 kilocode/openrouter 等">仅免费模型</label>
+                            <button class="btn btn-secondary" onclick="fetchModelDetails(this)" title="通过 auto-copilot 查询类型、规模和备注">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;display:inline;vertical-align:middle;margin-right:4px">
+                                    <circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>
+                                </svg>
+                                查询详情
+                            </button>
                         </div>
                     </div>
                 </div>
                 <div class="form-group">
-                    <label>模型列表</label>
+                    <input type="text" class="providerModels" placeholder="手动输入模型，逗号分隔（如自动获取失败）" oninput="onManualModelsInput(this)">
+                    <label>模型列表 <span class="model-count">(0/0)</span></label>
                     <div id="fetchedModelsContainer" class="fetched-models-container" style="display:none">
-                        <p class="models-hint">勾选要在工作台显示的模型：</p>
+                        <p class="models-hint">勾选要在工作台显示的模型；点击“查询详情”可通过 auto-copilot 补全类型、规模和备注：</p>
                         <div class="fetched-models-list" id="fetchedModelsList"></div>
                     </div>
-                    <input type="text" class="providerModels" placeholder="手动输入模型，逗号分隔（如自动获取失败）" oninput="onManualModelsInput(this)">
                 </div>
                 <div class="form-group">
                     <label>描述（可选）</label>
@@ -310,6 +323,208 @@ function sortModelNames(models) {
     return [...(models || [])].sort((a, b) => String(a).localeCompare(String(b)));
 }
 
+const MODEL_INFO_BATCH_SIZE = 20;
+
+function escapeAttr(str) {
+    return escapeHtml(str).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function findModelInfo(name) {
+    if (!name) return null;
+    const lower = String(name).toLowerCase();
+    return (modelCatalog || []).find(m => String(m.model || '').toLowerCase() === lower) || null;
+}
+
+function upsertLocalModelInfo(info) {
+    if (!info || !info.model) return;
+    const lower = String(info.model).toLowerCase();
+    const index = modelCatalog.findIndex(m => String(m.model || '').toLowerCase() === lower);
+    if (index >= 0) {
+        modelCatalog[index] = { ...modelCatalog[index], ...info };
+    } else {
+        modelCatalog.push(info);
+    }
+}
+
+// visibleSet 为 null 表示全部勾选；否则按集合决定。
+function renderModelRows(models, visibleSet) {
+    const rows = (models || []).map(m => {
+        const info = findModelInfo(m);
+        const checked = visibleSet == null ? true : visibleSet.has(m);
+        const type = info?.type || '—';
+        const paramSize = info?.paramSize || '—';
+        const notes = info?.notes || '—';
+        return `
+            <label class="model-row" data-model="${escapeAttr(m)}">
+                <input type="checkbox" value="${escapeAttr(m)}" ${checked ? 'checked' : ''}>
+                <span class="model-name" title="${escapeAttr(m)}">${escapeHtml(m)}</span>
+                <span class="model-type" title="${escapeAttr(info?.type || '')}">${escapeHtml(type)}</span>
+                <span class="model-param" title="${escapeAttr(info?.paramSize || '')}">${escapeHtml(paramSize)}</span>
+                <span class="model-notes" title="${escapeAttr(info?.notes || '')}">${escapeHtml(notes)}</span>
+            </label>
+        `;
+    }).join('');
+
+    return `
+        <div class="model-table-header">
+            <span>可见</span>
+            <span>模型</span>
+            <span>类型</span>
+            <span>规模</span>
+            <span>备注</span>
+        </div>
+        ${rows}
+    `;
+}
+
+function updateModelCount(dialog) {
+    const el = dialog.querySelector('.model-count');
+    if (!el) return;
+    const total = dialog.querySelectorAll('#fetchedModelsList .model-row').length;
+    const visible = dialog.querySelectorAll('#fetchedModelsList input[type="checkbox"]:checked').length;
+    el.textContent = `(${visible}/${total})`;
+}
+
+function bindModelSelection(dialog) {
+    const list = dialog.querySelector('#fetchedModelsList');
+    if (list) {
+        list.onchange = (e) => {
+            if (e.target && e.target.matches('input[type="checkbox"]')) {
+                updateModelCount(dialog);
+            }
+        };
+    }
+    updateModelCount(dialog);
+}
+
+function setModelRows(dialog, models, visibleSet) {
+    const container = dialog.querySelector('#fetchedModelsContainer');
+    const list = dialog.querySelector('#fetchedModelsList');
+    if (!container || !list) return;
+
+    if (!models || models.length === 0) {
+        list.innerHTML = '';
+        container.style.display = 'none';
+        bindModelSelection(dialog);
+        return;
+    }
+
+    list.innerHTML = renderModelRows(models, visibleSet);
+    container.style.display = 'block';
+    bindModelSelection(dialog);
+}
+
+function updateModelRow(dialog, info) {
+    if (!info?.model) return;
+    const lower = String(info.model).toLowerCase();
+    const rows = dialog.querySelectorAll('#fetchedModelsList .model-row');
+    for (const row of rows) {
+        if (String(row.dataset.model || '').toLowerCase() !== lower) continue;
+
+        const typeEl = row.querySelector('.model-type');
+        const paramEl = row.querySelector('.model-param');
+        const notesEl = row.querySelector('.model-notes');
+
+        if (typeEl) {
+            typeEl.textContent = info.type || '—';
+            typeEl.title = info.type || '';
+        }
+        if (paramEl) {
+            paramEl.textContent = info.paramSize || '—';
+            paramEl.title = info.paramSize || '';
+        }
+        if (notesEl) {
+            notesEl.textContent = info.notes || '—';
+            notesEl.title = info.notes || '';
+        }
+    }
+}
+
+async function fetchModelDetails(btn) {
+    const dialog = btn.closest('.dialog');
+    const rows = Array.from(dialog.querySelectorAll('#fetchedModelsList .model-row'));
+    const models = rows.map(row => row.dataset.model).filter(Boolean);
+
+    if (models.length === 0) {
+        showToast('请先获取或输入模型', 'warning');
+        return;
+    }
+
+    const unique = [];
+    const seen = new Set();
+    for (const model of models) {
+        const key = model.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        unique.push(model);
+    }
+
+    const batches = [];
+    for (let i = 0; i < unique.length; i += MODEL_INFO_BATCH_SIZE) {
+        batches.push(unique.slice(i, i + MODEL_INFO_BATCH_SIZE));
+    }
+
+    const originalHtml = btn.innerHTML;
+    const fetchBtn = dialog.querySelector('button[onclick="fetchModelsFromProvider(this)"]');
+    btn.disabled = true;
+    if (fetchBtn) fetchBtn.disabled = true;
+
+    let updated = 0;
+    let failed = 0;
+    let lastError = null;
+
+    try {
+        for (let i = 0; i < batches.length; i++) {
+            btn.innerHTML = `<span style="display:inline-block;width:14px;height:14px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin 0.6s linear infinite;vertical-align:middle;margin-right:4px"></span>查询中 ${i + 1}/${batches.length}`;
+
+            try {
+                const res = await fetch(`${API_BASE}/models/info`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ models: batches[i] })
+                });
+                const data = await res.json().catch(() => null);
+
+                if (!res.ok) {
+                    throw new Error(data?.error || `HTTP ${res.status}`);
+                }
+                if (data?.error) {
+                    lastError = data.error;
+                    failed += batches[i].length;
+                    // 配置类错误后续批次也会失败，直接停止
+                    if (/auto-copilot|配置/i.test(data.error)) break;
+                    continue;
+                }
+
+                for (const info of (data?.models || [])) {
+                    upsertLocalModelInfo(info);
+                    updateModelRow(dialog, info);
+                    updated++;
+                }
+                if (data?.missing?.length) failed += data.missing.length;
+            } catch (err) {
+                lastError = err.message;
+                failed += batches[i].length;
+                if (/auto-copilot|配置/i.test(err.message)) break;
+            }
+        }
+
+        if (updated > 0) {
+            showToast(
+                `已更新 ${updated} 个模型信息${failed > 0 ? `，${failed} 个未获取到` : ''}`,
+                failed > 0 ? 'warning' : 'success');
+        } else if (lastError) {
+            showToast(lastError, 'error');
+        } else {
+            showToast('未获取到模型信息', 'warning');
+        }
+    } finally {
+        btn.disabled = false;
+        btn.innerHTML = originalHtml;
+        if (fetchBtn) fetchBtn.disabled = false;
+    }
+}
+
 async function fetchModelsFromProvider(btn) {
     const dialog = btn.closest('.dialog');
     const baseUrl = dialog.querySelector('.providerBaseUrl').value.trim();
@@ -332,19 +547,11 @@ async function fetchModelsFromProvider(btn) {
         });
 
         const data = await res.json();
-        const container = dialog.querySelector('#fetchedModelsContainer');
-        const list = dialog.querySelector('#fetchedModelsList');
         const modelsInput = dialog.querySelector('.providerModels');
 
         if (data.models && data.models.length > 0) {
             const models = sortModelNames(data.models);
-            list.innerHTML = models.map(m => `
-                <label class="model-checkbox">
-                    <input type="checkbox" value="${escapeHtml(m)}" checked>
-                    <span class="model-name">${escapeHtml(m)}</span>
-                </label>
-            `).join('');
-            container.style.display = 'block';
+            setModelRows(dialog, models, null);
             modelsInput.value = models.join(', ');
             showToast(`成功获取 ${models.length} 个模型`);
         } else if (data.error) {
@@ -353,36 +560,22 @@ async function fetchModelsFromProvider(btn) {
             showToast('未获取到模型列表，请手动输入', 'warning');
         }
     } catch (err) {
-        showToast('获取模型列表失败: ' + err.message, 'error');
+        showToast('获取模型失败: ' + err.message, 'error');
     } finally {
         btn.disabled = false;
         btn.innerHTML = `
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;display:inline;vertical-align:middle;margin-right:4px">
                 <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
             </svg>
-            获取模型列表
+            获取模型
         `;
     }
 }
 
 function onManualModelsInput(input) {
     const dialog = input.closest('.dialog');
-    const container = dialog.querySelector('#fetchedModelsContainer');
-    const list = dialog.querySelector('#fetchedModelsList');
     const models = sortModelNames(input.value.split(',').map(s => s.trim()).filter(Boolean));
-
-    if (models.length > 0) {
-        list.innerHTML = models.map(m => `
-            <label class="model-checkbox">
-                <input type="checkbox" value="${escapeHtml(m)}" checked>
-                <span class="checkmark"></span>
-                <span class="model-name">${escapeHtml(m)}</span>
-            </label>
-        `).join('');
-        container.style.display = 'block';
-    } else {
-        container.style.display = 'none';
-    }
+    setModelRows(dialog, models, null);
 }
 
 function getSelectedModels(dialog) {
@@ -505,33 +698,33 @@ function editProvider(id) {
                     </div>
                     <div class="form-group">
                         <label>&nbsp;</label>
-                        <div style="display:flex; align-items:center; gap:8px;">
+                        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                             <button class="btn btn-secondary" onclick="fetchModelsFromProvider(this)">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;display:inline;vertical-align:middle;margin-right:4px">
                                     <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
                                 </svg>
-                                重新获取模型
+                                获取模型
                             </button>
-                            <input type="checkbox" id="freeonly" style="margin-left:8px">
-                            <label for="freeonly" title="适用于 kilocode/openrouter 等">仅添加免费模型</label>
+                            <input type="checkbox" id="freeonly">
+                            <label for="freeonly" title="适用于 kilocode/openrouter 等">仅免费模型</label>
+                            <button class="btn btn-secondary" onclick="fetchModelDetails(this)" title="通过 auto-copilot 查询类型、规模和备注">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;display:inline;vertical-align:middle;margin-right:4px">
+                                    <circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>
+                                </svg>
+                                查询详情
+                            </button>
                         </div>
                     </div>
                 </div>
                 <div class="form-group">
-                    <label>模型可见性</label>
+                    <input type="text" class="providerModels" value="${allModels.join(', ')}" placeholder="手动输入模型，逗号分隔" oninput="onManualModelsInput(this)">
+                    <label>模型可见性 <span class="model-count">(${allModels.filter(m => visibleSet.has(m)).length}/${allModels.length})</span></label>
                     <div id="fetchedModelsContainer" class="fetched-models-container" style="display:${allModels.length > 0 ? 'block' : 'none'}">
-                        <p class="models-hint">勾选要在工作台显示的模型：</p>
+                        <p class="models-hint">勾选要在工作台显示的模型；点击“查询详情”可通过 auto-copilot 补全类型、规模和备注：</p>
                         <div class="fetched-models-list" id="fetchedModelsList">
-                            ${allModels.map(m => `
-                                <label class="model-checkbox">
-                                    <input type="checkbox" value="${escapeHtml(m)}" ${visibleSet.has(m) ? 'checked' : ''}>
-                                    <span class="checkmark"></span>
-                                    <span class="model-name">${escapeHtml(m)}</span>
-                                </label>
-                            `).join('')}
+                            ${allModels.length > 0 ? renderModelRows(allModels, visibleSet) : ''}
                         </div>
                     </div>
-                    <input type="text" class="providerModels" value="${allModels.join(', ')}" placeholder="手动输入模型，逗号分隔" oninput="onManualModelsInput(this)">
                 </div>
                 <div class="form-group">
                     <label>描述（可选）</label>
@@ -545,6 +738,7 @@ function editProvider(id) {
         </div>
     `;
     document.body.appendChild(overlay);
+    bindModelSelection(overlay.querySelector('.dialog'));
 }
 
 async function updateProvider(btn, id) {
