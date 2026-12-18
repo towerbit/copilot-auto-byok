@@ -1578,7 +1578,20 @@ textarea {
 }
 
 .dialog.dialog-wide {
-    max-width: 680px;
+    max-width: 740px;
+}
+
+.dialog.dialog-wide .dialog-header {
+    padding: var(--space-4) var(--space-4) var(--space-3);
+}
+
+.dialog.dialog-wide .dialog-body {
+    padding: var(--space-4);
+    gap: var(--space-3);
+}
+
+.dialog.dialog-wide .dialog-footer {
+    padding: var(--space-3) var(--space-4);
 }
 
 .dialog-header {
@@ -1690,61 +1703,100 @@ textarea {
     background: var(--bg-base);
     border: 1px solid var(--border-default);
     border-radius: var(--radius-md);
-    padding: var(--space-3);
-    margin-bottom: var(--space-3);
+    padding: var(--space-2) var(--space-3);
+    margin-bottom: var(--space-2);
+    overflow-x: auto;
 }
 
 .models-hint {
     font-size: 12px;
     color: var(--text-secondary);
-    margin-bottom: var(--space-2);
+    margin-bottom: var(--space-1);
+}
+
+.model-count {
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 400;
+    margin-left: 2px;
 }
 
 .fetched-models-list {
     display: flex;
-    flex-wrap: wrap;
-    gap: var(--space-2);
+    flex-direction: column;
+    min-width: 540px;
     max-height: 200px;
     overflow-y: auto;
-}
-
-.model-checkbox {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    padding: var(--space-2) var(--space-3);
     background: var(--bg-card-solid);
     border: 1px solid var(--border-default);
-    border-radius: var(--radius-md);
-    cursor: pointer;
-    transition: all var(--transition-fast);
+    border-radius: var(--radius-sm);
+}
+
+.model-table-header,
+.model-row {
+    display: grid;
+    grid-template-columns: 40px minmax(120px, 1.5fr) 54px 48px minmax(90px, 1.6fr);
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
     font-size: 13px;
 }
 
-.model-checkbox:hover {
-    border-color: var(--border-strong);
+.model-table-header {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--bg-base);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    border-bottom: 1px solid var(--border-default);
 }
 
-.model-checkbox input {
+.model-row {
+    cursor: pointer;
+    border-bottom: 1px solid var(--border-default);
+    transition: background var(--transition-fast);
+}
+
+.model-row:last-child {
+    border-bottom: none;
+}
+
+.model-row:hover {
+    background: rgba(0, 0, 0, 0.03);
+}
+
+.model-row input[type="checkbox"] {
     width: 18px;
     height: 18px;
+    margin: 0;
     accent-color: var(--accent);
     cursor: pointer;
-    flex-shrink: 0;
 }
 
-.model-checkbox .model-name {
+.model-row .model-name {
     color: var(--text-primary);
     font-weight: 500;
-    user-select: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
-.model-checkbox:has(input:checked) {
-    background: rgba(0, 95, 184, 0.1);
-    border-color: var(--accent);
+.model-row .model-type,
+.model-row .model-param,
+.model-row .model-notes {
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
-.model-checkbox:has(input:checked) .model-name {
+.model-row:has(input:checked) {
+    background: rgba(0, 95, 184, 0.08);
+}
+
+.model-row:has(input:checked) .model-name {
     color: var(--accent);
 }
 
@@ -1927,6 +1979,141 @@ textarea {
 .status-badge.error {
     background: var(--error-bg);
     color: var(--error);
+}
+
+/* ── Log Detail ────────────────────────────────────────────── */
+.log-status-cell {
+    white-space: nowrap;
+}
+
+.log-detail-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    margin-left: 6px;
+    padding: 0;
+    vertical-align: middle;
+    background: var(--bg-card-solid);
+    color: var(--text-secondary);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    transition: all var(--transition-fast);
+}
+
+.log-detail-btn:hover {
+    color: var(--accent);
+    border-color: var(--accent);
+}
+
+.log-detail-btn svg {
+    width: 14px;
+    height: 14px;
+    display: block;
+}
+
+.dialog.dialog-log {
+    max-width: 1000px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.dialog.dialog-log .dialog-body {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    gap: var(--space-3);
+}
+
+.log-detail-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.log-detail-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+}
+
+.log-detail-tabs {
+    display: flex;
+    gap: 6px;
+}
+
+.log-detail-tab {
+    padding: 4px 14px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    background: transparent;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    transition: all var(--transition-fast);
+}
+
+.log-detail-tab:hover {
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+}
+
+.log-detail-tab.active {
+    color: #fff;
+    background: var(--accent);
+    border-color: var(--accent);
+}
+
+.log-detail-actions {
+    display: flex;
+    gap: var(--space-2);
+}
+
+.log-detail-warning {
+    padding: var(--space-2) var(--space-3);
+    font-size: 12px;
+    color: var(--warning);
+    background: var(--warning-bg);
+    border: 1px solid var(--warning);
+    border-radius: var(--radius-sm);
+}
+
+.log-detail-warning[hidden] {
+    display: none;
+}
+
+.log-detail-note {
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.log-detail-note[hidden] {
+    display: none;
+}
+
+.log-detail-content {
+    height: 58vh;
+    max-height: 58vh;
+    margin: 0;
+    padding: var(--space-3);
+    overflow: auto;
+    background: var(--bg-base);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    font-family: ui-monospace, SFMono-Regular, Consolas, "Courier New", monospace;
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-word;
 }
 
 /* ── Responsive ────────────────────────────────────────────── */

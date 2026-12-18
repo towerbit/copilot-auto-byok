@@ -21,17 +21,23 @@ public class AdminController : ControllerBase
     private readonly LogCleanupService _logCleanupService;
     private readonly IPoolService _poolService;
     private readonly IModelRanker _ranker;
+    private readonly IModelCatalogService _modelCatalogService;
+    private readonly IModelInfoService _modelInfoService;
 
     public AdminController(
         IConfigService configService,
         LogCleanupService logCleanupService,
         IPoolService poolService,
-        IModelRanker ranker)
+        IModelRanker ranker,
+        IModelCatalogService modelCatalogService,
+        IModelInfoService modelInfoService)
     {
         _configService = configService;
         _logCleanupService = logCleanupService;
         _poolService = poolService;
         _ranker = ranker;
+        _modelCatalogService = modelCatalogService;
+        _modelInfoService = modelInfoService;
     }
 
     [HttpGet("config")]
@@ -103,6 +109,28 @@ public class AdminController : ControllerBase
         _ranker.Invalidate();
 
         return Ok(new { message = "Provider deleted", removedFromPool = removed });
+    }
+
+    /// <summary>返回全局模型元数据缓存，供前端在编辑供应商时直接展示。</summary>
+    [HttpGet("model-catalog")]
+    public IActionResult GetModelCatalog()
+    {
+        return Ok(_modelCatalogService.GetAll());
+    }
+
+    /// <summary>
+    /// 通过 auto-copilot 批量查询模型信息。单次最多 50 个模型，前端按批提交。
+    /// </summary>
+    [HttpPost("models/info")]
+    public async Task<IActionResult> QueryModelInfo(
+        [FromBody] ModelInfoRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request?.Models == null || request.Models.Count == 0)
+            return BadRequest(new { error = "模型列表不能为空" });
+
+        var result = await _modelInfoService.QueryAsync(request.Models, cancellationToken);
+        return Ok(result);
     }
 
     [HttpPost("providers/fetch-models")]

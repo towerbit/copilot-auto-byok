@@ -41,6 +41,7 @@ public class ProxyService : IProxyService
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IModelResolver _resolver;
     private readonly IModelRanker _ranker;
+    private readonly IRequestLogCache _requestLogCache;
     private readonly ILogger<ProxyService> _logger;
     // 实际用的根本就不是下面这些模型，预置价格毫无用处
     internal static readonly Dictionary<string, (double input, double output)> Pricing = new()
@@ -75,6 +76,7 @@ public class ProxyService : IProxyService
         IHttpClientFactory httpClientFactory,
         IModelResolver resolver,
         IModelRanker ranker,
+        IRequestLogCache requestLogCache,
         ILogger<ProxyService> logger)
     {
         _configService = configService;
@@ -82,6 +84,7 @@ public class ProxyService : IProxyService
         _httpClientFactory = httpClientFactory;
         _resolver = resolver;
         _ranker = ranker;
+        _requestLogCache = requestLogCache;
         _logger = logger;
     }
 
@@ -90,6 +93,7 @@ public class ProxyService : IProxyService
         var config = _configService.GetConfiguration();
         var metrics = new RequestMetrics
         {
+            RequestId = Guid.NewGuid().ToString("N"),
             Timestamp = DateTime.UtcNow,
             RequestedModel = requestedModel,
             Protocol = protocol,
@@ -97,6 +101,8 @@ public class ProxyService : IProxyService
         };
 
         var stopwatch = Stopwatch.StartNew();
+        // 非流式响应正文；流式响应由 MetricsCollectingStream 收集后单独写入缓存。
+        string? capturedResponse = null;
         // 流式并且已把响应流交给调用方时为 true：此时指标改由 MetricsCollectingStream
         // 在 DisposeAsync 时落库，ForwardAsync 不再 Stop 计时、也不再记录。
         var streamHandoff = false;
@@ -273,10 +279,12 @@ public class ProxyService : IProxyService
                 // 诊断：抓取 mimo 原始响应（进 ToolCallXmlStripStream 之前）
                 var diagRaw = new DiagnoseStream(originalStream, "RAW", _logger);
                 var teeStream = new MetricsCollectingStream(
-                    diagRaw, targetProviderType, metrics, stopwatch, _metricsService, _logger, response.IsSuccessStatusCode);
+                    diagRaw, targetProviderType, metrics, stopwatch, _metricsService, _logger, response.IsSuccessStatusCode,
+                    _requestLogCache, bodyText);
 #else
                 var teeStream = new MetricsCollectingStream(
-                    originalStream, targetProviderType, metrics, stopwatch, _metricsService, _logger, response.IsSuccessStatusCode);
+                    originalStream, targetProviderType, metrics, stopwatch, _metricsService, _logger, response.IsSuccessStatusCode,
+                    _requestLogCache, bodyText);
 #endif
                 {
                     // 针对 mimo：剥离 content 里的 <tool_call> XML 复述，并从中捞回必填工具参数
@@ -307,6 +315,7 @@ public class ProxyService : IProxyService
             else
             {
                 var responseContent = await response.Content.ReadAsStringAsync(cancellationToken);
+                capturedResponse = responseContent;
                 if (targetProviderType == "openai")
                     ParseOpenAIUsage(responseContent, metrics);
                 else
@@ -361,6 +370,25 @@ public class ProxyService : IProxyService
                 stopwatch.Stop();
                 if (metrics.TotalDurationMs == 0)
                     metrics.TotalDurationMs = stopwatch.ElapsedMilliseconds;
+
+                try
+                {
+                    // 失败且没有响应正文时，把错误信息作为“响应”展示，便于排查。
+                    var responseForLog = capturedResponse ?? metrics.Error;
+                    _requestLogCache.Add(
+                        metrics.RequestId,
+                        metrics.Timestamp,
+                        bodyText,
+                        responseForLog,
+                        isStreaming,
+                        metrics.StatusCode,
+                        metrics.IsSuccess);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to cache request/response body");
+                }
+
                 await _metricsService.RecordAsync(metrics);
             }
             // streamHandoff == true 时故意不 Stop：计时持续到响应体读完，
@@ -882,6 +910,8 @@ internal class MetricsCollectingStream : Stream
     private readonly Stopwatch _stopwatch;
     private readonly IMetricsService _metricsService;
     private readonly ILogger<ProxyService> _logger;
+    private readonly IRequestLogCache _requestLogCache;
+    private readonly string _requestBody;
     private readonly bool _isSuccess;
     private bool _disposed;
 
@@ -892,7 +922,9 @@ internal class MetricsCollectingStream : Stream
         Stopwatch stopwatch,
         IMetricsService metricsService,
         ILogger<ProxyService> logger,
-        bool isSuccess)
+        bool isSuccess,
+        IRequestLogCache requestLogCache,
+        string requestBody)
     {
         _inner = inner;
         _copy = new MemoryStream();
@@ -902,6 +934,8 @@ internal class MetricsCollectingStream : Stream
         _metricsService = metricsService;
         _logger = logger;
         _isSuccess = isSuccess;
+        _requestLogCache = requestLogCache;
+        _requestBody = requestBody;
     }
 
     public override bool CanRead => _inner.CanRead;
@@ -986,6 +1020,26 @@ internal class MetricsCollectingStream : Stream
         return contentText;
     }
 
+    /// <summary>把本次请求体和上游返回的流式原文写入内存滚动缓存（失败不影响主流程）。</summary>
+    private void CacheBody(string contentText)
+    {
+        try
+        {
+            _requestLogCache.Add(
+                _metrics.RequestId,
+                _metrics.Timestamp,
+                _requestBody,
+                contentText,
+                _metrics.IsStreaming,
+                _metrics.StatusCode,
+                _metrics.IsSuccess);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to cache streaming request/response body");
+        }
+    }
+
     /// <summary>
     /// 异步释放：解析用量后 await 落库。这是流式请求写入 request_metrics 的正式路径，
     /// 调用方必须 await DisposeAsync，否则无法 await RecordAsync。
@@ -1000,6 +1054,7 @@ internal class MetricsCollectingStream : Stream
             var contentText = ParseAndFillMetrics();
 
             await _metricsService.RecordAsync(_metrics).ConfigureAwait(false);
+            CacheBody(contentText);
 
             _logger.LogDebug("Streaming metrics recorded: prompt={Prompt}, completion={Completion}, total={Total}ms, contentLength={ContentLength}",
                 _metrics.PromptTokens, _metrics.CompletionTokens, _metrics.TotalDurationMs, contentText.Length);
@@ -1029,6 +1084,7 @@ internal class MetricsCollectingStream : Stream
                 var contentText = ParseAndFillMetrics();
 
                 _metricsService.RecordAsync(_metrics).GetAwaiter().GetResult();
+                CacheBody(contentText);
 
                 _logger.LogDebug("Streaming metrics recorded (sync dispose): prompt={Prompt}, completion={Completion}, total={Total}ms, contentLength={ContentLength}",
                     _metrics.PromptTokens, _metrics.CompletionTokens, _metrics.TotalDurationMs, contentText.Length);

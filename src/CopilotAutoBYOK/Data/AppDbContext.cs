@@ -14,6 +14,7 @@ public class AppDbContext : DbContext
     public DbSet<RequestMetricsEntity> RequestMetrics { get; set; } = null!;
     public DbSet<FastPoolItemEntity> FastPoolItems { get; set; } = null!;
     public DbSet<AppSettingEntity> AppSettings { get; set; } = null!;
+    public DbSet<ModelCatalogEntity> ModelCatalog { get; set; } = null!;
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -62,6 +63,7 @@ public class AppDbContext : DbContext
         {
             entity.ToTable("request_metrics");
             entity.HasKey(e => e.Id);
+            entity.Property(e => e.RequestId).HasColumnName("request_id").HasMaxLength(64);
             entity.Property(e => e.Timestamp).IsRequired();
             entity.Property(e => e.RequestedModel).HasColumnName("requested_model").IsRequired().HasMaxLength(200);
             entity.Property(e => e.ActualModel).HasColumnName("actual_model").IsRequired().HasMaxLength(200);
@@ -110,6 +112,19 @@ public class AppDbContext : DbContext
             entity.HasKey(e => e.SettingKey);
             entity.Property(e => e.SettingKey).HasMaxLength(100);
             entity.Property(e => e.Value).IsRequired();
+        });
+
+        // 模型元数据缓存：按模型名全局共享。
+        // 注意：ModelCatalogService.EnsureSchema() 里有同名原生 DDL 用于老库补表，两者必须保持一致。
+        modelBuilder.Entity<ModelCatalogEntity>(entity =>
+        {
+            entity.ToTable("ModelCatalog");
+            entity.HasKey(e => e.Model);
+            entity.Property(e => e.Model).HasMaxLength(200);
+            entity.Property(e => e.Type).HasMaxLength(50);
+            entity.Property(e => e.ParamSize).HasMaxLength(50);
+            entity.Property(e => e.Notes).HasMaxLength(500);
+            entity.Property(e => e.UpdatedAt).IsRequired();
         });
     }
 }
@@ -168,6 +183,7 @@ public class ByokEnvConfigEntity
 public class RequestMetricsEntity
 {
     public int Id { get; set; }
+    public string RequestId { get; set; } = "";
     public DateTime Timestamp { get; set; }
     public string RequestedModel { get; set; } = "";
     public string ActualModel { get; set; } = "";
@@ -223,4 +239,14 @@ public class AppSettingEntity
 {
     public string SettingKey { get; set; } = "";
     public string Value { get; set; } = "";
+}
+
+/// <summary>模型元数据缓存，按模型名全局共享。</summary>
+public class ModelCatalogEntity
+{
+    public string Model { get; set; } = "";
+    public string? Type { get; set; }
+    public string? ParamSize { get; set; }
+    public string? Notes { get; set; }
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
 }
